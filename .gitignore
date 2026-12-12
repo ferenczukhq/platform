@@ -1,0 +1,5 @@
+# Rust build output
+/target/
+
+# IDE settings (JetBrains RustRover)
+/.idea/
