@@ -8,12 +8,13 @@ The foundation layer intended to be shared by
 ## Status
 
 Early development. The repository holds the design of the first platform
-function and the contract that products use to embed it. There is no
-functionality yet.
+function, the contract that products use to embed it, and an in-memory
+reference implementation of that contract that runs in a single process.
+There is no replication yet.
 
 | Crate | Description | Status |
 |---|---|---|
-| [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product | Contract defined; no implementation yet |
+| [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product | Contract defined; in-memory reference implementation, no replication yet |
 
 ## Documentation
 
@@ -27,6 +28,7 @@ Requires Rust 1.88 or later.
 ```sh
 cargo build
 cargo test
+cargo run --example kv
 ```
 
 Continuous integration checks formatting, Clippy lints, tests, documentation,

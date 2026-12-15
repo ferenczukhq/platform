@@ -9,8 +9,9 @@
 //! # Status
 //!
 //! Early development. This crate defines the contract: the [`StateMachine`]
-//! that products implement and the [`Log`] that `czuk-log` provides. No
-//! implementation of [`Log`] exists yet.
+//! that products implement and the [`Log`] that `czuk-log` provides. The only
+//! implementation of [`Log`] is [`MemoryLog`], a single-process reference
+//! implementation without replication, network or disk.
 //!
 //! # Guarantees
 //!
@@ -37,12 +38,14 @@
 
 mod error;
 mod log;
+mod memory;
 mod state_machine;
 mod status;
 mod types;
 
 pub use error::{MembershipError, ProposeError, ReadError, RestoreError};
 pub use log::{Committed, Log};
+pub use memory::MemoryLog;
 pub use state_machine::{ApplyContext, StateMachine};
 pub use status::{Role, Status};
 pub use types::{
