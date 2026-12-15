@@ -1,0 +1,12 @@
+[package]
+name = "czuk-log"
+description = "Replicated, consensus-based log embedded in each product of the platform."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
