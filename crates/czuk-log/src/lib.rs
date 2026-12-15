@@ -1,17 +1,50 @@
 //! `czuk-log` is the replicated, consensus-based log of the platform.
 //!
 //! Each product embeds `czuk-log` in its binary and supplies a deterministic
-//! state machine. `czuk-log` makes every replica of the product apply the same
-//! commands, in the same order, exactly once, through crashes, network
+//! [`StateMachine`]. `czuk-log` makes every replica of the product apply the
+//! same commands, in the same order, exactly once, through crashes, network
 //! partitions, membership changes and upgrades. Products depend on this
 //! crate's contract, never on a consensus protocol.
 //!
 //! # Status
 //!
-//! Early development. The contract is not implemented yet: this crate
-//! currently contains no functionality.
+//! Early development. This crate defines the contract: the [`StateMachine`]
+//! that products implement and the [`Log`] that `czuk-log` provides. No
+//! implementation of [`Log`] exists yet.
+//!
+//! # Guarantees
+//!
+//! Every implementation of [`Log`] must provide:
+//!
+//! - **G1, durability.** A committed command survives the loss of any set of
+//!   replicas that the quorum configuration tolerates (any minority, with
+//!   majority quorums).
+//! - **G2, total order.** Every replica applies the same commands, in the same
+//!   order, exactly once.
+//! - **G3, honest acknowledgement.** If [`Log::propose`] succeeds, the command
+//!   is committed and applied.
+//! - **G4, linearizable reads.** A read never observes a state older than a
+//!   command already acknowledged.
+//! - **G5, storage integrity.** Corruption of a log entry or snapshot is
+//!   detected; corrupted data is never applied or served.
+//! - **G6, deterministic upgrades.** All replicas switch state machine versions
+//!   at the same log position.
 //!
 //! # Design
 //!
 //! - [czuk-log design](https://github.com/ferenczukhq/platform/blob/main/docs/design/czuk-log.md)
 //! - [Architecture decision records](https://github.com/ferenczukhq/platform/tree/main/docs/adr)
+
+mod error;
+mod log;
+mod state_machine;
+mod status;
+mod types;
+
+pub use error::{MembershipError, ProposeError, ReadError, RestoreError};
+pub use log::{Committed, Log};
+pub use state_machine::{ApplyContext, StateMachine};
+pub use status::{Role, Status};
+pub use types::{
+    ConsensusTime, Epoch, NodeId, Position, RequestNumber, SessionId, StateMachineVersion,
+};
