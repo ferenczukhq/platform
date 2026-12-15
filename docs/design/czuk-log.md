@@ -1,0 +1,238 @@
+# czuk-log: design
+
+| | |
+|---|---|
+| **Status** | Accepted design. Implementation has not started. |
+| **Date** | 2026-12-15 |
+| **Decisions** | [ADR-0004](../adr/0004-products-as-replicated-state-machines.md) to [ADR-0009](../adr/0009-conformance-test-suite.md) |
+
+## 1. Summary
+
+`czuk-log` is the first function of the platform: a replicated, consensus-based log delivered as a library and embedded in the binary of each product. A product supplies a deterministic state machine; `czuk-log` makes sure every replica of that product applies the same commands, in the same order, exactly once, and keeps doing so through crashes, network partitions, membership changes and upgrades.
+
+The products never depend on a consensus protocol. They depend on the `czuk-log` contract. The first implementation of that contract is a facade over [openraft](https://github.com/databendlabs/openraft).
+
+## 2. Context
+
+Every product planned on top of the platform (a double-entry ledger, a reconciliation engine, and others) is, at its core, a **replicated state machine**: what makes it a ledger or a reconciler is its state machine; what keeps it correct and available is an ordered, durable, agreed-upon log of commands underneath.
+
+Building that log once, as a platform function, gives every product the same guarantees and lets each product focus on its own state machine. The approach follows systems such as TigerBeetle, which pairs a consensus log with a ledger state machine inside a single process.
+
+## 3. Goals and non-goals
+
+**Goals**
+
+- A protocol-neutral contract: products are coupled to `czuk-log`, never to Raft or any other protocol.
+- Strong guarantees suited to financial workloads: durability by quorum, total order, exactly-once application, linearizable reads.
+- Fault isolation between products: each product runs its own cluster.
+- Upgrades without downtime and without replica divergence.
+- A contract that can be verified independently of the implementation.
+
+**Non-goals (for now)**
+
+- Transport between products, or between clients and products.
+- Sharding a product across several logs.
+- Transactions spanning more than one product.
+- Byzantine fault tolerance (replicas of a cluster run inside a single trust domain).
+
+## 4. Terminology
+
+The contract uses neutral terms. Each consensus protocol maps them to its own vocabulary.
+
+| `czuk-log` | Meaning | Raft (openraft) | VSR | Multi-Paxos |
+|---|---|---|---|---|
+| **Command** | An opaque instruction proposed by a product | entry payload | request | value |
+| **Position** | Monotonic position of a command in the log | log index | op number | slot |
+| **Epoch** | The current term of the replica that orders the log | term | view | ballot |
+| **Primary** | The replica that orders commands in the current epoch | leader | primary | distinguished proposer |
+| **Member** | A replica of the cluster, voter or follower | voter / learner | replica | acceptor / learner |
+| **Snapshot** | The complete state at a given position | snapshot | checkpoint | snapshot |
+| **ConsensusTime** | A timestamp assigned by the primary before a command is written to the log | (provided by `czuk-log`) | timestamp (in TigerBeetle) | (provided by the application) |
+
+## 5. Architecture
+
+```mermaid
+flowchart LR
+    C[Client] --> LB[Load balancer]
+    LB --> N1
+    LB --> N2
+    LB --> N3
+
+    subgraph N1[Node 1: product binary]
+        SM1[Product state machine] --- F1[czuk-log facade]
+        F1 --- OR1[openraft]
+        F1 --- ST1[(Versioned storage)]
+    end
+    subgraph N2[Node 2: product binary]
+        SM2[Product state machine] --- F2[czuk-log facade]
+        F2 --- OR2[openraft]
+        F2 --- ST2[(Versioned storage)]
+    end
+    subgraph N3[Node 3: product binary]
+        SM3[Product state machine] --- F3[czuk-log facade]
+        F3 --- OR3[openraft]
+        F3 --- ST3[(Versioned storage)]
+    end
+
+    F1 <-- "gRPC + mTLS" --> F2
+    F2 <-- "gRPC + mTLS" --> F3
+    F1 <-- "gRPC + mTLS" --> F3
+```
+
+Inside each product binary:
+
+- **Product state machine.** Implemented by the product. Deterministic.
+- **czuk-log facade.** The public contract. Owns client sessions, request forwarding, read consistency, `ConsensusTime`, the storage format and the upgrade protocol.
+- **openraft.** Consensus: primary election, replication, commit by quorum, membership changes, snapshot transfer.
+- **Versioned storage.** Log entries and snapshots, serialized by `czuk-log` with a format version and a checksum on every record.
+- **Transport.** gRPC with mutual TLS between replicas, behind an internal trait.
+
+Each product runs its own cluster. A failure, a bad deploy or a compromised credential in one product's cluster does not reach another product's cluster.
+
+## 6. The contract
+
+### 6.1 What the product implements
+
+```rust
+// Illustrative only. Names and signatures will be refined during implementation.
+trait StateMachine {
+    /// Applies a committed command. Must be deterministic: no clock, no randomness,
+    /// no I/O. The same inputs in the same order must produce the same state on
+    /// every replica.
+    fn apply(&mut self, ctx: ApplyContext, command: &[u8]) -> Vec<u8>;
+
+    /// Serializes the full state.
+    fn snapshot(&self) -> Vec<u8>;
+
+    /// Rebuilds the state from a snapshot.
+    fn restore(&mut self, snapshot: &[u8]);
+}
+
+struct ApplyContext {
+    position: Position,
+    consensus_time: ConsensusTime,
+    state_machine_version: u32,
+}
+```
+
+### 6.2 What `czuk-log` provides
+
+| Operation | Behaviour |
+|---|---|
+| `propose(session, request_number, command)` | Returns only after the command is committed by quorum **and** applied, with the state machine's response. Can be called on any member. |
+| `read(query)` | Linearizable read, served by any member. |
+| `add_follower(node)` | Adds a member that receives the log but does not vote. |
+| `promote(node)` | Turns a follower into a voter. |
+| `remove(node)` | Removes a member. |
+| `transfer_primary(node)` | Moves the primary role, for maintenance and rolling upgrades. |
+| `propose_upgrade(version)` | Records in the log the position at which every replica switches to a new state machine version. |
+| `status()` | Role, epoch, committed position, applied position and health, for monitoring. |
+
+### 6.3 Commands are opaque bytes
+
+`czuk-log` does not know the types of any product. Each product serializes its own commands. Coupling the platform to product types would defeat the purpose of a platform (ADR-0006).
+
+### 6.4 Exactly-once application: client sessions
+
+A network failure can leave a client without knowing whether a command was committed. Retrying could apply it twice; not retrying could lose it. `czuk-log` removes the ambiguity for every product:
+
+- each client registers a **session** and numbers its requests;
+- the session table is part of the replicated state, so every replica knows the last request number and the last response of each session;
+- a duplicate request is not applied again; the original response is returned.
+
+Session expiry and the size limit of the session table are open questions (section 12).
+
+### 6.5 Reads are linearizable only
+
+A read served by any member reflects every command committed before the read started. The member confirms with the primary which position it must have applied, waits until it has applied that position, and then serves the read. Lease-based reads and stale follower reads are deliberately left out of the contract: in a financial system a stale balance is an error, not an optimisation.
+
+### 6.6 Any member accepts requests
+
+Clients can reach any member, usually through a load balancer. When a request needs consensus and the member is not the primary, the member forwards it to the primary over the private network and returns the response. There is no redirect error in the public contract. Forwarding is one more place where an outcome can become unknown; client sessions cover it.
+
+### 6.7 ConsensusTime
+
+The primary assigns a timestamp to each command before it is written to the log. The state machine receives it in `ApplyContext` and never reads a clock. Every replica therefore sees the same time for the same command. `ConsensusTime` is monotonic across epochs.
+
+## 7. Guarantees
+
+| # | Guarantee |
+|---|---|
+| G1 | **Durability.** A committed command survives the loss of any set of replicas that the quorum configuration tolerates (any minority, with majority quorums). |
+| G2 | **Total order.** Every replica applies the same commands, in the same order, exactly once. |
+| G3 | **Honest acknowledgement.** If `propose` succeeds, the command is committed and applied. |
+| G4 | **Linearizable reads.** A read never observes a state older than a command already acknowledged. |
+| G5 | **Storage integrity.** Corruption of a log entry or snapshot is detected; corrupted data is never applied or served. |
+| G6 | **Deterministic upgrades.** All replicas switch state machine versions at the same log position. |
+
+G5 is delivered today at the level of detection and fail-stop: a replica that detects corruption stops serving and is rebuilt from healthy replicas. Recovering a corrupted entry while the replica keeps participating in the protocol (protocol-aware recovery, as described by Alagappan et al., USENIX FAST '18) requires changes inside the consensus implementation and is expected to come from upstream improvements to openraft.
+
+## 8. Errors
+
+| Error | Meaning | Client action |
+|---|---|---|
+| **Rejected** | The command was definitely not committed (for example, the member is shutting down). | Retry. |
+| **Unknown outcome** | Timeout or connection loss after the command may have been proposed. | Retry with the same session and request number; exactly-once is preserved. |
+| **Incompatible version** | A replica or client speaks an unsupported protocol or format version. | Upgrade; never ignore. |
+
+## 9. Storage
+
+- `czuk-log` serializes everything openraft asks it to persist. The on-disk format belongs to `czuk-log`, not to the consensus library.
+- Every log entry and every snapshot carries a **format version** and a **checksum**.
+- A snapshot is an **envelope** containing: position, membership, last `ConsensusTime`, state machine version, client session table, and the product's opaque state. The envelope is the portable unit across versions and protocols.
+
+## 10. Transport
+
+- gRPC (tonic) over HTTP/2 with mutual TLS (rustls) between replicas, for consensus messages (replication, votes, snapshots) and for request forwarding to the primary.
+- Standard X.509 certificates, compatible with automated rotation and workload identity.
+- On connection, replicas exchange protocol and format versions and refuse incompatible peers. When in doubt, stopping is safer than diverging.
+- The transport is an internal trait and is not part of the public contract. It can be replaced (for example by QUIC or a custom binary protocol) if measurements show a bottleneck.
+
+## 11. Upgrades and migration
+
+**Upgrading a product (frequent).** During a rolling upgrade, replicas running the old and the new binary coexist. If the new binary applied a command differently, replicas would silently diverge. To prevent that:
+
+1. the new binary can apply both the old and the new rules;
+2. after all replicas run the new binary, an operator calls `propose_upgrade(N)`;
+3. the upgrade command is committed at position P; every replica applies version N−1 before P and version N from P onwards.
+
+**Upgrading openraft (occasional).** The `czuk-log` storage format and transport messages are versioned independently of openraft, so library upgrades that change internal formats are absorbed by the facade.
+
+**Replacing the consensus protocol (rare).** Replicas running different protocols cannot form a quorum, so a replica-by-replica swap is impossible. The planned path is **live migration by replay**: start the new cluster from a snapshot at position P, replay the commands committed after P in the old cluster (commands are opaque bytes with their `ConsensusTime` and session data, applied deterministically), then pause the old primary for a few seconds, let the new cluster catch up, and switch routing. A controlled stop is the fallback.
+
+## 12. Testing
+
+- **Conformance suite.** Tests written against the contract, not against openraft. Any implementation of `czuk-log` must pass them (ADR-0009). They check G1 to G6 under injected faults: network partitions and delays, crashes and restarts, disk corruption, membership changes, mixed-version clusters and migration by replay.
+- **Deterministic simulation.** openraft ships a deterministic simulated runtime, which allows reproducible fault scenarios.
+
+## 13. Failure modes
+
+| Failure | Expected behaviour |
+|---|---|
+| Primary crashes | A new primary is chosen; committed commands are preserved; in-flight requests may return *unknown outcome* and are retried safely. |
+| Minority of replicas lost | The cluster keeps committing. |
+| Majority of replicas lost | The cluster stops accepting commands (it never accepts commands it cannot make durable). |
+| Network partition | Only the side with a quorum makes progress. |
+| Corrupted entry on one replica | The replica detects it, stops serving and is rebuilt from healthy replicas. |
+| Incompatible peer | The connection is refused. |
+| Product bug in a new version | Not activated until `propose_upgrade`; until then the old rules apply on every replica. |
+
+## 14. Open questions
+
+1. Client sessions: expiry policy and maximum size of the session table.
+2. Linearizable reads served by followers: confirm the exact openraft mechanism.
+3. Forwarding to the primary: design inside the facade (openraft reports the known leader; forwarding is ours).
+4. openraft's `raft-kv-memstore-dedup` example: study it for the client sessions design.
+5. Default quorum configuration (majority or one of openraft's flexible quorum memberships) and the minimum cluster size.
+6. Snapshot frequency and log compaction policy.
+7. Metrics and traces exposed by `status()` and by the facade.
+
+## 15. References
+
+- openraft: <https://github.com/databendlabs/openraft>
+- TigerBeetle architecture and safety: <https://docs.tigerbeetle.com/>
+- D. Ongaro and J. Ousterhout, *In Search of an Understandable Consensus Algorithm (Raft)*, USENIX ATC 2014.
+- B. Liskov and J. Cowling, *Viewstamped Replication Revisited*, MIT, 2012.
+- H. Howard, D. Malkhi and A. Spiegelman, *Flexible Paxos: Quorum intersection revisited*, 2016.
+- R. Alagappan et al., *Protocol-Aware Recovery for Consensus-Based Storage*, USENIX FAST 2018.
+- M. Kleppmann, *Turning the database inside-out*, Strange Loop 2014.
