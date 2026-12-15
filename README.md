@@ -8,12 +8,12 @@ The foundation layer intended to be shared by
 ## Status
 
 Early development. The repository holds the design of the first platform
-function and the Rust workspace where it will be implemented. There is no
+function and the contract that products use to embed it. There is no
 functionality yet.
 
 | Crate | Description | Status |
 |---|---|---|
-| [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product | Design accepted; implementation not started |
+| [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product | Contract defined; no implementation yet |
 
 ## Documentation
 
@@ -28,6 +28,12 @@ Requires Rust 1.88 or later.
 cargo build
 cargo test
 ```
+
+Continuous integration checks formatting, Clippy lints, tests, documentation,
+the minimum supported Rust version and, with
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny), dependency licenses,
+security advisories and sources. See [`deny.toml`](deny.toml) and
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ## License
 
