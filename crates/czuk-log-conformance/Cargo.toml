@@ -1,0 +1,15 @@
+[package]
+name = "czuk-log-conformance"
+description = "Conformance test suite for implementations of the czuk-log contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+czuk-log = { path = "../czuk-log" }
+
+[lints]
+workspace = true

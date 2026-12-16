@@ -15,6 +15,7 @@ There is no replication yet.
 | Crate | Description | Status |
 |---|---|---|
 | [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product | Contract defined; in-memory reference implementation, no replication yet |
+| [`czuk-log-conformance`](crates/czuk-log-conformance) | Conformance test suite for implementations of the `czuk-log` contract | Version 0: behaviour without faults, on a single member |
 
 ## Documentation
 

@@ -226,6 +226,8 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 5. Default quorum configuration (majority or one of openraft's flexible quorum memberships) and the minimum cluster size.
 6. Snapshot frequency and log compaction policy.
 7. Metrics and traces exposed by `status()` and by the facade.
+8. Request numbers out of sequence (neither the next request of the session nor the last one): the in-memory reference implementation rejects them with `Rejected`. Decide whether the contract requires that, and whether results of earlier requests must be kept.
+9. `propose_upgrade` with a version that is not newer than the one in force: the in-memory reference implementation rejects it with `Rejected`. Decide whether the contract requires that.
 
 ## 15. References
 

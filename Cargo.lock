@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "czuk-log"
 version = "0.0.0"
+
+[[package]]
+name = "czuk-log-conformance"
+version = "0.0.0"
+dependencies = [
+ "czuk-log",
+]
