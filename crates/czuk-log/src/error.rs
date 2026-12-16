@@ -19,8 +19,11 @@ pub enum ProposeError {
     /// The command may or may not have been committed (for example, a timeout
     /// or a lost connection). Retry with the same session and request number.
     UnknownOutcome,
-    /// The session is unknown to the cluster or has expired. Open a new
-    /// session.
+    /// The session is unknown to the cluster, has expired or was evicted
+    /// (see [`SessionPolicy`](crate::SessionPolicy)). Open a new session.
+    ///
+    /// If this follows [`UnknownOutcome`](Self::UnknownOutcome), whether the
+    /// earlier command was applied is not known to `czuk-log`.
     UnknownSession,
     /// A replica or client speaks an unsupported protocol or format version.
     IncompatibleVersion(String),

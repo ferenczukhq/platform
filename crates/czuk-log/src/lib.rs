@@ -39,13 +39,15 @@
 mod error;
 mod log;
 mod memory;
+mod session;
 mod state_machine;
 mod status;
 mod types;
 
 pub use error::{MembershipError, ProposeError, ReadError, RestoreError};
 pub use log::{Committed, Log};
-pub use memory::MemoryLog;
+pub use memory::{MemoryLog, MemoryLogBuilder};
+pub use session::SessionPolicy;
 pub use state_machine::{ApplyContext, StateMachine};
 pub use status::{Role, Status};
 pub use types::{

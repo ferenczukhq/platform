@@ -140,7 +140,12 @@ A network failure can leave a client without knowing whether a command was commi
 - the session table is part of the replicated state, so every replica knows the last request number and the last response of each session;
 - a duplicate request is not applied again; the original response is returned.
 
-Session expiry and the size limit of the session table are open questions (section 12).
+The session table cannot grow forever. A **session policy** (ADR-0010) removes sessions deterministically, using only the log:
+
+- a session **expires** once more than the idle timeout (default one hour) has passed, in `ConsensusTime`, since its last activity; activity is opening the session or applying a new request in it, while a retry answered with the stored result is not;
+- when the table holds the maximum number of sessions (default 10 000), opening a new session **evicts** the least recently active one.
+
+Because both decisions depend only on positions and `ConsensusTime`, every replica removes the same sessions at the same position; all replicas of a cluster must use the same policy. A request in an expired or evicted session fails with *unknown session*. Exactly-once application holds while the session lives: if a session expires between an *unknown outcome* and its retry, whether the command was applied can only be learned from the product's state.
 
 ### 6.5 Reads are linearizable only
 
@@ -172,7 +177,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 | Error | Meaning | Client action |
 |---|---|---|
 | **Rejected** | The command was definitely not committed (for example, the member is shutting down). | Retry. |
-| **Unknown outcome** | Timeout or connection loss after the command may have been proposed. | Retry with the same session and request number; exactly-once is preserved. |
+| **Unknown outcome** | Timeout or connection loss after the command may have been proposed. | Retry with the same session and request number; exactly-once is preserved while the session lives (section 6.4). |
 | **Incompatible version** | A replica or client speaks an unsupported protocol or format version. | Upgrade; never ignore. |
 
 ## 9. Storage
@@ -219,7 +224,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 
 ## 14. Open questions
 
-1. Client sessions: expiry policy and maximum size of the session table.
+1. Resolved: client session expiry and the maximum size of the session table (section 6.4, ADR-0010).
 2. Linearizable reads served by followers: confirm the exact openraft mechanism.
 3. Forwarding to the primary: design inside the facade (openraft reports the known leader; forwarding is ours).
 4. openraft's `raft-kv-memstore-dedup` example: study it for the client sessions design.

@@ -7,19 +7,25 @@
 //!
 //! Version 0 checks behaviour without faults, on a single member: total order
 //! and exactly-once application, honest acknowledgement, linearizable reads,
-//! consensus time and state machine upgrades. Injected faults and membership
-//! changes are not covered yet.
+//! consensus time, state machine upgrades and client session expiry. Injected
+//! faults and membership changes are not covered yet.
 //!
 //! # Running the suite
 //!
 //! Each scenario is an `async fn` that takes a function creating a new log
-//! around a [`Probe`]. The suite does not depend on an async runtime: the
-//! caller supplies one. [`conformance_suite!`] generates one `#[test]` per
-//! scenario:
+//! around a [`Probe`], with a [`SessionPolicy`] and a [`TestClock`] that the
+//! log must use for consensus time. The suite does not depend on an async
+//! runtime: the caller supplies one. [`conformance_suite!`] generates one
+//! `#[test]` per scenario:
 //!
 //! ```ignore
 //! czuk_log_conformance::conformance_suite!(
-//!     new_log = |probe| MemoryLog::new(probe),
+//!     new_log = |probe: Probe, policy: SessionPolicy, clock: TestClock| {
+//!         MemoryLog::builder(probe)
+//!             .clock(clock.reader())
+//!             .session_policy(policy)
+//!             .build()
+//!     },
 //!     block_on = block_on,
 //! );
 //! ```
@@ -28,10 +34,61 @@
 //! state machine, which answers every query with the full history of commands
 //! it applied.
 
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use czuk_log::{
     ApplyContext, Committed, ConsensusTime, Log, Position, ProposeError, RequestNumber,
-    RestoreError, SessionId, StateMachine, StateMachineVersion,
+    RestoreError, SessionId, SessionPolicy, StateMachine, StateMachineVersion,
 };
+
+/// A manual clock that scenarios move to control consensus time.
+///
+/// Clones share the same time. Implementations under test read it through
+/// [`reader`](Self::reader) wherever they would read a clock. The clock may
+/// be set backwards; consensus time must still never decrease.
+#[derive(Debug, Clone)]
+pub struct TestClock(Arc<AtomicU64>);
+
+impl TestClock {
+    /// Time at which every scenario starts: one second after the Unix epoch.
+    pub const START: ConsensusTime = ConsensusTime::from_unix_nanos(1_000_000_000);
+
+    /// Creates a clock at [`START`](Self::START).
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::START.as_unix_nanos())))
+    }
+
+    /// Current time of the clock.
+    pub fn now(&self) -> ConsensusTime {
+        ConsensusTime::from_unix_nanos(self.0.load(Ordering::SeqCst))
+    }
+
+    /// Sets the clock, forwards or backwards.
+    pub fn set(&self, time: ConsensusTime) {
+        self.0.store(time.as_unix_nanos(), Ordering::SeqCst);
+    }
+
+    /// Moves the clock forward.
+    pub fn advance(&self, by: Duration) {
+        let nanos = u64::try_from(by.as_nanos()).expect("duration fits in u64 nanoseconds");
+        self.0.fetch_add(nanos, Ordering::SeqCst);
+    }
+
+    /// A function that reads this clock, to give to the implementation.
+    pub fn reader(&self) -> impl Fn() -> ConsensusTime + Send + Sync + 'static {
+        let clock = self.clone();
+        move || clock.now()
+    }
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// A command as applied by [`Probe`], with its [`ApplyContext`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +201,22 @@ impl StateMachine for Probe {
     }
 }
 
+/// Creates a log with `policy` and a fresh [`TestClock`].
+fn start<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    policy: SessionPolicy,
+) -> (L, TestClock) {
+    let clock = TestClock::new();
+    (new_log(Probe::new(), policy, clock.clone()), clock)
+}
+
+fn policy(idle_timeout: Duration, max_sessions: usize) -> SessionPolicy {
+    SessionPolicy::new(
+        idle_timeout,
+        NonZeroUsize::new(max_sessions).expect("max_sessions is positive"),
+    )
+}
+
 /// Reads the history of commands applied, through a linearizable read.
 async fn history(log: &impl Log) -> Vec<Applied> {
     let answer = log.read(Vec::new()).await.expect("read failed");
@@ -169,8 +242,10 @@ fn record(committed: &Committed) -> Applied {
 
 /// Positions of committed commands increase strictly, and each command is
 /// applied at the position reported in its result (G2).
-pub async fn positions_increase_and_match_apply_context<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn positions_increase_and_match_apply_context<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default());
     let session = open(&log).await;
 
     let mut last = Position::default();
@@ -187,8 +262,10 @@ pub async fn positions_increase_and_match_apply_context<L: Log>(new_log: &impl F
 }
 
 /// Commands are applied exactly in the order they were proposed (G2).
-pub async fn commands_are_applied_in_proposed_order<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn commands_are_applied_in_proposed_order<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default());
     let session = open(&log).await;
 
     let commands: Vec<Vec<u8>> = (1..=10u8).map(|n| vec![n; usize::from(n)]).collect();
@@ -201,8 +278,10 @@ pub async fn commands_are_applied_in_proposed_order<L: Log>(new_log: &impl Fn(Pr
 
 /// Retrying the last request of a session returns the original result and
 /// does not apply the command again (G2, exactly once).
-pub async fn retry_returns_the_original_result<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn retry_returns_the_original_result<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default());
     let session = open(&log).await;
 
     let first = propose(&log, session, 1, b"first").await;
@@ -216,8 +295,10 @@ pub async fn retry_returns_the_original_result<L: Log>(new_log: &impl Fn(Probe) 
 }
 
 /// Interleaved sessions number their requests independently (G2).
-pub async fn sessions_are_independent<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn sessions_are_independent<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default());
     let a = open(&log).await;
     let b = open(&log).await;
     assert_ne!(a, b, "sessions must have distinct ids");
@@ -241,8 +322,10 @@ pub async fn sessions_are_independent<L: Log>(new_log: &impl Fn(Probe) -> L) {
 }
 
 /// A session that was never opened is reported as unknown.
-pub async fn unknown_session_is_reported<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn unknown_session_is_reported<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default());
     let result = log
         .propose(
             SessionId::new(u128::MAX),
@@ -256,8 +339,10 @@ pub async fn unknown_session_is_reported<L: Log>(new_log: &impl Fn(Probe) -> L) 
 
 /// Once `propose` succeeds, the command is applied, visible to reads and
 /// reflected in the status (G3, G4).
-pub async fn acknowledged_command_is_visible<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn acknowledged_command_is_visible<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default());
     let session = open(&log).await;
 
     for request in 1..=3_u64 {
@@ -275,11 +360,16 @@ pub async fn acknowledged_command_is_visible<L: Log>(new_log: &impl Fn(Probe) ->
 }
 
 /// Consensus time never decreases along the log.
-pub async fn consensus_time_never_decreases<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn consensus_time_never_decreases<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, clock) = start(new_log, SessionPolicy::default());
     let session = open(&log).await;
 
-    for request in 1..=20 {
+    let start = TestClock::START.as_unix_nanos();
+    let readings = [0, 5, 3, 3, 9, 1, 12, 12, 7, 20];
+    for (request, reading) in (1..).zip(readings) {
+        clock.set(ConsensusTime::from_unix_nanos(start + reading));
         propose(&log, session, request, &[]).await;
     }
     let times: Vec<ConsensusTime> = history(&log)
@@ -291,11 +381,17 @@ pub async fn consensus_time_never_decreases<L: Log>(new_log: &impl Fn(Probe) -> 
         times.is_sorted(),
         "consensus time decreased along the log: {times:?}"
     );
+    assert!(
+        times.last().unwrap().as_unix_nanos() >= start + 20,
+        "consensus time does not follow the clock forward: {times:?}"
+    );
 }
 
 /// A state machine upgrade takes effect right after its position (G6).
-pub async fn upgrade_takes_effect_after_its_position<L: Log>(new_log: &impl Fn(Probe) -> L) {
-    let log = new_log(Probe::new());
+pub async fn upgrade_takes_effect_after_its_position<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default());
     let session = open(&log).await;
     let current = log.status().state_machine_version;
     let next = StateMachineVersion::new(current.get() + 1);
@@ -310,11 +406,84 @@ pub async fn upgrade_takes_effect_after_its_position<L: Log>(new_log: &impl Fn(P
     assert_eq!(log.status().state_machine_version, next);
 }
 
+/// An idle session expires once more than the idle timeout has passed since
+/// its last activity, in consensus time.
+pub async fn idle_session_expires<L: Log>(new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L) {
+    let timeout = Duration::from_secs(10);
+    let (log, clock) = start(new_log, policy(timeout, 100));
+    let session = open(&log).await;
+    propose(&log, session, 1, b"first").await;
+
+    clock.advance(timeout);
+    propose(&log, session, 2, b"at the timeout").await;
+
+    clock.advance(timeout + Duration::from_nanos(1));
+    let result = log
+        .propose(session, RequestNumber::new(3), b"too late".to_vec())
+        .await;
+    assert_eq!(result, Err(ProposeError::UnknownSession));
+
+    let applied: Vec<Vec<u8>> = history(&log).await.into_iter().map(|a| a.command).collect();
+    assert_eq!(applied, [b"first".to_vec(), b"at the timeout".to_vec()]);
+}
+
+/// Opening a session and applying new requests keep it alive; a retry
+/// answered with the stored result does not.
+pub async fn new_requests_renew_a_session<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let timeout = Duration::from_secs(10);
+    let step = Duration::from_secs(6);
+    let (log, clock) = start(new_log, policy(timeout, 100));
+    let session = open(&log).await;
+
+    let mut last = None;
+    for request in 1..=5 {
+        clock.advance(step);
+        last = Some(propose(&log, session, request, &request.to_be_bytes()).await);
+    }
+
+    clock.advance(step);
+    let retry = propose(&log, session, 5, &5_u64.to_be_bytes()).await;
+    assert_eq!(Some(retry), last);
+
+    clock.advance(step);
+    let result = log
+        .propose(session, RequestNumber::new(5), 5_u64.to_be_bytes().to_vec())
+        .await;
+    assert_eq!(result, Err(ProposeError::UnknownSession));
+}
+
+/// When the session table is full, opening a session evicts the least
+/// recently active one.
+pub async fn least_recently_active_session_is_evicted<L: Log>(
+    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, clock) = start(new_log, policy(Duration::from_secs(3600), 2));
+    let a = open(&log).await;
+    clock.advance(Duration::from_secs(1));
+    let b = open(&log).await;
+    clock.advance(Duration::from_secs(1));
+    propose(&log, a, 1, b"a1").await;
+    clock.advance(Duration::from_secs(1));
+    let c = open(&log).await;
+
+    let result = log.propose(b, RequestNumber::new(1), b"b1".to_vec()).await;
+    assert_eq!(result, Err(ProposeError::UnknownSession));
+    propose(&log, a, 2, b"a2").await;
+    propose(&log, c, 1, b"c1").await;
+
+    let applied: Vec<Vec<u8>> = history(&log).await.into_iter().map(|a| a.command).collect();
+    assert_eq!(applied, [b"a1".to_vec(), b"a2".to_vec(), b"c1".to_vec()]);
+}
+
 /// Generates one `#[test]` per conformance scenario.
 ///
 /// - `new_log`: an expression of a type that implements
-///   `Fn(Probe) -> L`, where `L` implements [`Log`]. Each scenario calls it
-///   once to create a fresh log.
+///   `Fn(Probe, SessionPolicy, TestClock) -> L`, where `L` implements
+///   [`Log`]. Each scenario calls it once to create a fresh log, which must
+///   apply commands to the probe, expire sessions with the policy and take
+///   consensus time from the clock.
 /// - `block_on`: the path of a function that runs a future to completion,
 ///   `fn<F: Future>(F) -> F::Output`.
 #[macro_export]
@@ -331,6 +500,9 @@ macro_rules! conformance_suite {
             acknowledged_command_is_visible,
             consensus_time_never_decreases,
             upgrade_takes_effect_after_its_position,
+            idle_session_expires,
+            new_requests_renew_a_session,
+            least_recently_active_session_is_evicted,
         );
     };
 }

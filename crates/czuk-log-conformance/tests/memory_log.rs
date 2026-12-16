@@ -5,8 +5,8 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use czuk_log::MemoryLog;
-use czuk_log_conformance::{Probe, conformance_suite};
+use czuk_log::{MemoryLog, SessionPolicy};
+use czuk_log_conformance::{Probe, TestClock, conformance_suite};
 
 /// Polls a future once. `MemoryLog` futures are always ready.
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -21,6 +21,11 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 conformance_suite!(
-    new_log = |probe: Probe| MemoryLog::new(probe),
+    new_log = |probe: Probe, policy: SessionPolicy, clock: TestClock| {
+        MemoryLog::builder(probe)
+            .clock(clock.reader())
+            .session_policy(policy)
+            .build()
+    },
     block_on = block_on,
 );

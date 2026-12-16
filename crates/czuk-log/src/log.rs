@@ -38,6 +38,10 @@ pub trait Log: Send + Sync {
     /// Opening a session is itself a command committed to the log, so that
     /// every replica knows the session.
     ///
+    /// Sessions do not live forever: an idle session expires, and the least
+    /// recently active session is evicted when the session table is full. See
+    /// [`SessionPolicy`](crate::SessionPolicy).
+    ///
     /// # Errors
     ///
     /// See [`ProposeError`].
@@ -55,6 +59,12 @@ pub trait Log: Send + Sync {
     ///
     /// See [`ProposeError`]. After [`ProposeError::UnknownOutcome`], retry
     /// with the same session and request number.
+    ///
+    /// Exactly-once application holds while the session lives. If the
+    /// session expires or is evicted before a retry, the retry fails with
+    /// [`ProposeError::UnknownSession`], and whether the original command was
+    /// applied can only be learned from the product's state. Retry promptly,
+    /// well within the [`SessionPolicy`](crate::SessionPolicy) idle timeout.
     fn propose(
         &self,
         session: SessionId,
