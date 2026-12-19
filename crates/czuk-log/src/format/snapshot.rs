@@ -1,37 +1,15 @@
 //! Snapshot envelopes.
 
 use super::{
-    FormatError, Reader, Writer, check_header, len_u32, len_u64, to_usize, verify_checksum,
+    FormatError, MembershipState, Reader, Writer, check_header, len_u32, len_u64, to_usize,
+    verify_checksum,
 };
 use crate::{
-    Committed, ConsensusTime, Epoch, NodeId, Position, RequestNumber, SessionId,
-    StateMachineVersion,
+    Committed, ConsensusTime, Epoch, Position, RequestNumber, SessionId, StateMachineVersion,
 };
 
 /// Magic number of a snapshot frame.
 const MAGIC: &[u8; 4] = b"CZLS";
-
-const VOTER: u8 = 1;
-const FOLLOWER: u8 = 2;
-
-/// Role of a member recorded in a snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum MemberRole {
-    /// Votes and stores the log.
-    Voter,
-    /// Receives the log but does not vote.
-    Follower,
-}
-
-/// A member of the cluster at the snapshot's position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Member {
-    /// The member.
-    pub node: NodeId,
-    /// Its role.
-    pub role: MemberRole,
-}
 
 /// A client session at the snapshot's position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +28,7 @@ pub struct SessionRecord {
 ///
 /// Encoded as a `CZLS` frame: magic, format version, a reserved `u16`,
 /// position, epoch, last consensus time, state machine version, the
-/// members, the client sessions, the product's state, and a CRC32C
+/// membership, the client sessions, the product's state, and a CRC32C
 /// checksum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEnvelope {
@@ -62,8 +40,8 @@ pub struct SnapshotEnvelope {
     pub consensus_time: ConsensusTime,
     /// State machine version in force at `position`.
     pub state_machine_version: StateMachineVersion,
-    /// Members of the cluster.
-    pub members: Vec<Member>,
+    /// Membership in force at `position`.
+    pub membership: MembershipState,
     /// Client sessions, in ascending session order.
     pub sessions: Vec<SessionRecord>,
     /// The product's state, from
@@ -76,8 +54,9 @@ impl SnapshotEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::TooLarge`] if there are more than `u32::MAX`
-    /// members or sessions, or a session response longer than 4 GiB.
+    /// Returns [`FormatError::TooLarge`] if a list has more than `u32::MAX`
+    /// items, or a session response or member address is longer than
+    /// 4 GiB.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         let mut frame = Writer::new();
         frame.bytes(MAGIC);
@@ -88,14 +67,7 @@ impl SnapshotEnvelope {
         frame.u64(self.consensus_time.as_unix_nanos());
         frame.u32(self.state_machine_version.get());
 
-        frame.u32(len_u32(self.members.len(), "member list")?);
-        for member in &self.members {
-            frame.u64(member.node.get());
-            frame.u8(match member.role {
-                MemberRole::Voter => VOTER,
-                MemberRole::Follower => FOLLOWER,
-            });
-        }
+        self.membership.encode_into(&mut frame)?;
 
         frame.u32(len_u32(self.sessions.len(), "session table")?);
         for session in &self.sessions {
@@ -138,16 +110,7 @@ impl SnapshotEnvelope {
         let consensus_time = ConsensusTime::from_unix_nanos(reader.u64()?);
         let state_machine_version = StateMachineVersion::new(reader.u32()?);
 
-        let mut members = Vec::new();
-        for _ in 0..reader.u32()? {
-            let node = NodeId::new(reader.u64()?);
-            let role = match reader.u8()? {
-                VOTER => MemberRole::Voter,
-                FOLLOWER => MemberRole::Follower,
-                other => return Err(FormatError::UnknownMemberRole(other)),
-            };
-            members.push(Member { node, role });
-        }
+        let membership = MembershipState::decode_from(&mut reader)?;
 
         let mut sessions = Vec::new();
         for _ in 0..reader.u32()? {
@@ -180,7 +143,7 @@ impl SnapshotEnvelope {
             epoch,
             consensus_time,
             state_machine_version,
-            members,
+            membership,
             sessions,
             state,
         })
@@ -190,7 +153,8 @@ impl SnapshotEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::crc32c;
+    use crate::NodeId;
+    use crate::format::{MembershipRecord, NodeAddress, crc32c};
 
     fn envelope() -> SnapshotEnvelope {
         SnapshotEnvelope {
@@ -198,16 +162,22 @@ mod tests {
             epoch: Epoch::new(3),
             consensus_time: ConsensusTime::from_unix_nanos(9_000),
             state_machine_version: StateMachineVersion::new(2),
-            members: vec![
-                Member {
-                    node: NodeId::new(1),
-                    role: MemberRole::Voter,
+            membership: MembershipState {
+                log_id: Some((Epoch::new(1), Position::new(2))),
+                membership: MembershipRecord {
+                    configs: vec![vec![NodeId::new(1), NodeId::new(2), NodeId::new(3)]],
+                    nodes: vec![
+                        NodeAddress {
+                            node: NodeId::new(1),
+                            address: "a".into(),
+                        },
+                        NodeAddress {
+                            node: NodeId::new(4),
+                            address: "b".into(),
+                        },
+                    ],
                 },
-                Member {
-                    node: NodeId::new(4),
-                    role: MemberRole::Follower,
-                },
-            ],
+            },
             sessions: vec![
                 SessionRecord {
                     session: SessionId::new(1),
@@ -238,7 +208,7 @@ mod tests {
         assert_eq!(SnapshotEnvelope::decode(&frame), Ok(envelope()));
 
         let empty = SnapshotEnvelope {
-            members: Vec::new(),
+            membership: MembershipState::default(),
             sessions: Vec::new(),
             state: Vec::new(),
             ..envelope()
@@ -282,14 +252,24 @@ mod tests {
             Err(FormatError::UnsupportedVersion(9))
         );
 
-        let mut role = frame.clone();
-        let first_role = 4 + 2 + 2 + 8 + 8 + 8 + 4 + 4 + 8;
-        role[first_role] = 7;
-        reseal(&mut role);
-        assert_eq!(
-            SnapshotEnvelope::decode(&role),
-            Err(FormatError::UnknownMemberRole(7))
-        );
+        let mut flag = frame.clone();
+        let membership_flag = 4 + 2 + 2 + 8 + 8 + 8 + 4;
+        flag[membership_flag] = 7;
+        reseal(&mut flag);
+        assert!(matches!(
+            SnapshotEnvelope::decode(&flag),
+            Err(FormatError::Malformed(_))
+        ));
+
+        let mut address = frame.clone();
+        let first_address = membership_flag + 1 + 8 + 8 + 4 + 4 + 3 * 8 + 4 + 8 + 4;
+        assert_eq!(address[first_address], b'a');
+        address[first_address] = 0xFF;
+        reseal(&mut address);
+        assert!(matches!(
+            SnapshotEnvelope::decode(&address),
+            Err(FormatError::Malformed(_))
+        ));
 
         let mut extra = frame[..frame.len() - 4].to_vec();
         extra.push(0);

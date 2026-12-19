@@ -12,5 +12,6 @@
 | [0008](0008-replica-transport-grpc-mtls.md) | gRPC with mutual TLS between replicas | Accepted |
 | [0009](0009-conformance-test-suite.md) | A conformance test suite for the czuk-log contract | Accepted |
 | [0010](0010-client-session-expiry.md) | Client sessions expire by idle timeout and are evicted when the table is full | Accepted |
+| [0011](0011-replicated-decisions-at-apply-time.md) | Replicated decisions are made at apply time | Accepted |
 
 Designs: [czuk-log](../design/czuk-log.md).

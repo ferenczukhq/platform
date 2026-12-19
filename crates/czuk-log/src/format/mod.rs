@@ -23,11 +23,13 @@ use std::fmt;
 
 mod crc32c;
 mod entry;
+mod membership;
 mod snapshot;
 
 pub use crc32c::crc32c;
 pub use entry::{EntryKind, EntryRecord};
-pub use snapshot::{Member, MemberRole, SessionRecord, SnapshotEnvelope};
+pub use membership::{MembershipRecord, MembershipState, NodeAddress};
+pub use snapshot::{SessionRecord, SnapshotEnvelope};
 
 /// Version of the storage format written by this crate.
 pub const FORMAT_VERSION: u16 = 1;
@@ -49,8 +51,6 @@ pub enum FormatError {
     ChecksumMismatch,
     /// The entry kind is unknown to this format version.
     UnknownEntryKind(u8),
-    /// The member role is unknown to this format version.
-    UnknownMemberRole(u8),
     /// The frame's checksum is valid but its contents are inconsistent.
     Malformed(&'static str),
     /// A field is too large to be encoded.
@@ -67,7 +67,6 @@ impl fmt::Display for FormatError {
             }
             Self::ChecksumMismatch => f.write_str("checksum mismatch"),
             Self::UnknownEntryKind(kind) => write!(f, "unknown entry kind {kind}"),
-            Self::UnknownMemberRole(role) => write!(f, "unknown member role {role}"),
             Self::Malformed(detail) => write!(f, "malformed frame: {detail}"),
             Self::TooLarge(field) => write!(f, "{field} is too large to encode"),
         }

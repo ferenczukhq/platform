@@ -36,8 +36,23 @@ Payload by kind:
 | 1 | open session | empty |
 | 2 | command | session (`u128`), request number (`u64`), command bytes (the rest of the payload) |
 | 3 | upgrade | state machine version (`u32`) |
+| 4 | blank | empty; written by a new primary to commit the entries of earlier epochs |
+| 5 | membership | a membership configuration (below) |
 
-The payload length makes frames self-delimiting, so a sequence of frames can be read one after another. New kinds (for example membership changes) get new codes within the same format version; a reader that does not know a kind refuses the frame.
+The consensus time of an entry is the time its primary proposed; the effective consensus time is computed when the entry is applied (ADR-0011). Blank and membership entries carry a consensus time of 0.
+
+The payload length makes frames self-delimiting, so a sequence of frames can be read one after another. New kinds get new codes within the same format version; a reader that does not know a kind refuses the frame.
+
+### Membership configuration
+
+| Field | Size |
+|---|---|
+| voter set count *c* | 4 |
+| *c* × voter set: node count *k* (`u32`), then *k* node ids (`u64`, ascending) | variable |
+| member count *m* | 4 |
+| *m* × member: node id (`u64`), address length *a* (`u32`), address (UTF-8) | variable |
+
+There is one voter set normally and two during a joint-consensus change. A member that is in no voter set is a follower: it receives the log but does not vote.
 
 ## Snapshot envelope (`CZLS`)
 
@@ -50,8 +65,9 @@ The payload length makes frames self-delimiting, so a sequence of frames can be 
 | epoch | 8 |
 | consensus time | 8 |
 | state machine version | 4 |
-| member count *m* | 4 |
-| *m* × member: node id (`u64`), role (`u8`: 1 voter, 2 follower) | 9 each |
+| membership has a log id (0 or 1) | 1 |
+| if 1: epoch and position of the membership entry | 16 |
+| membership configuration (above) | variable |
 | session count *s* | 4 |
 | *s* × session (below) | variable |
 | product state length *p* (`u64`) | 8 |
@@ -74,4 +90,4 @@ Sessions are written in ascending session order. The envelope is the portable un
 
 ## Versioning
 
-Version 1 is the only version. A reader refuses any other version. When a version 2 exists, readers will accept the current and the previous version, so that rolling upgrades can read what older replicas wrote.
+Version 1 is the only version. A reader refuses any other version. The first draft of version 1 stored the snapshot's members as a plain list of node ids and roles; it was replaced by the membership configuration above before any implementation stored version 1 durably. When a version 2 exists, readers will accept the current and the previous version, so that rolling upgrades can read what older replicas wrote.

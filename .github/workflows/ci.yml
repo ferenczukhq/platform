@@ -23,6 +23,10 @@ env:
 #
 # Jobs other than msrv use the toolchain from rust-toolchain.toml, which
 # `rustup toolchain install` reads when called without arguments.
+#
+# Jobs that compile cache the dependency builds with rust-cache, keyed by job,
+# toolchain and Cargo.lock. Only runs on main save the cache; pull requests
+# restore it.
 
 jobs:
   fmt:
@@ -43,6 +47,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --all-features
 
   test:
@@ -53,6 +60,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --all-features
 
   doc:
@@ -63,6 +73,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo doc --workspace --all-features --no-deps
 
   msrv:
@@ -74,6 +87,9 @@ jobs:
           persist-credentials: false
       # Keep in sync with `rust-version` in Cargo.toml.
       - run: rustup toolchain install 1.88.0 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +1.88.0 check --workspace --all-targets --all-features
 
   deny:

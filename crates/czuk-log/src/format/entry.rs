@@ -1,7 +1,8 @@
 //! Log entry frames.
 
 use super::{
-    CHECKSUM_LEN, FormatError, Reader, Writer, check_header, len_u32, to_usize, verify_checksum,
+    CHECKSUM_LEN, FormatError, MembershipRecord, Reader, Writer, check_header, len_u32, to_usize,
+    verify_checksum,
 };
 use crate::{ConsensusTime, Epoch, Position, RequestNumber, SessionId, StateMachineVersion};
 
@@ -14,6 +15,8 @@ const HEADER_LEN: usize = 36;
 const OPEN_SESSION: u8 = 1;
 const COMMAND: u8 = 2;
 const UPGRADE: u8 = 3;
+const BLANK: u8 = 4;
+const MEMBERSHIP: u8 = 5;
 
 /// What a log entry records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +35,11 @@ pub enum EntryKind {
     },
     /// A state machine upgrade: commands after this entry use `version`.
     Upgrade(StateMachineVersion),
+    /// An entry with no content, written by a new primary to commit the
+    /// entries of earlier epochs.
+    Blank,
+    /// A change of cluster membership.
+    Membership(MembershipRecord),
 }
 
 /// A log entry as stored.
@@ -75,6 +83,11 @@ impl EntryRecord {
             EntryKind::Upgrade(version) => {
                 payload.u32(version.get());
                 UPGRADE
+            }
+            EntryKind::Blank => BLANK,
+            EntryKind::Membership(membership) => {
+                membership.encode_into(&mut payload)?;
+                MEMBERSHIP
             }
         };
         let payload = payload.0;
@@ -143,6 +156,8 @@ impl EntryRecord {
                 command: payload.take(payload.0.len())?.to_vec(),
             },
             UPGRADE => EntryKind::Upgrade(StateMachineVersion::new(payload.u32()?)),
+            BLANK => EntryKind::Blank,
+            MEMBERSHIP => EntryKind::Membership(MembershipRecord::decode_from(&mut payload)?),
             other => return Err(FormatError::UnknownEntryKind(other)),
         };
         payload.finish()?;
@@ -188,6 +203,26 @@ mod tests {
                 },
             ),
             base(4, EntryKind::Upgrade(StateMachineVersion::new(2))),
+            base(5, EntryKind::Blank),
+            base(
+                6,
+                EntryKind::Membership(MembershipRecord {
+                    configs: vec![
+                        vec![crate::NodeId::new(1), crate::NodeId::new(2)],
+                        vec![crate::NodeId::new(2), crate::NodeId::new(3)],
+                    ],
+                    nodes: vec![
+                        crate::format::NodeAddress {
+                            node: crate::NodeId::new(1),
+                            address: "replica-1:7000".into(),
+                        },
+                        crate::format::NodeAddress {
+                            node: crate::NodeId::new(4),
+                            address: String::new(),
+                        },
+                    ],
+                }),
+            ),
         ]
     }
 

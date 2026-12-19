@@ -9,9 +9,11 @@
 //! # Status
 //!
 //! Early development. This crate defines the contract: the [`StateMachine`]
-//! that products implement and the [`Log`] that `czuk-log` provides. The only
-//! implementation of [`Log`] is [`MemoryLog`], a single-process reference
-//! implementation without replication, network or disk.
+//! that products implement and the [`Log`] that `czuk-log` provides. It also
+//! holds the storage [`format`](mod@format), the deterministic [`replica`] core shared by
+//! every implementation, and [`MemoryLog`], a single-process reference
+//! implementation without replication, network or disk. The replicated
+//! implementation on openraft is in the `czuk-log-raft` crate.
 //!
 //! # Guarantees
 //!
@@ -40,6 +42,7 @@ mod error;
 pub mod format;
 mod log;
 mod memory;
+pub mod replica;
 mod session;
 mod state_machine;
 mod status;

@@ -1,0 +1,22 @@
+[package]
+name = "czuk-log-raft"
+description = "Implementation of the czuk-log contract on openraft."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+czuk-log = { path = "../czuk-log" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+czuk-log-conformance = { path = "../czuk-log-conformance" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -5,22 +5,22 @@
 //!
 //! # Status
 //!
-//! Version 0 checks behaviour without faults, on a single member: total order
+//! Version 0 checks behaviour without faults, through one member: total order
 //! and exactly-once application, honest acknowledgement, linearizable reads,
 //! consensus time, state machine upgrades and client session expiry. Injected
 //! faults and membership changes are not covered yet.
 //!
 //! # Running the suite
 //!
-//! Each scenario is an `async fn` that takes a function creating a new log
-//! around a [`Probe`], with a [`SessionPolicy`] and a [`TestClock`] that the
-//! log must use for consensus time. The suite does not depend on an async
+//! Each scenario is an `async fn` that takes an async function creating a
+//! new log around a [`Probe`], with a [`SessionPolicy`] and a [`TestClock`]
+//! that the log must use for consensus time. The suite does not depend on an async
 //! runtime: the caller supplies one. [`conformance_suite!`] generates one
 //! `#[test]` per scenario:
 //!
 //! ```ignore
 //! czuk_log_conformance::conformance_suite!(
-//!     new_log = |probe: Probe, policy: SessionPolicy, clock: TestClock| {
+//!     new_log = async |probe: Probe, policy: SessionPolicy, clock: TestClock| {
 //!         MemoryLog::builder(probe)
 //!             .clock(clock.reader())
 //!             .session_policy(policy)
@@ -202,12 +202,12 @@ impl StateMachine for Probe {
 }
 
 /// Creates a log with `policy` and a fresh [`TestClock`].
-fn start<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+async fn start<L: Log>(
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
     policy: SessionPolicy,
 ) -> (L, TestClock) {
     let clock = TestClock::new();
-    (new_log(Probe::new(), policy, clock.clone()), clock)
+    (new_log(Probe::new(), policy, clock.clone()).await, clock)
 }
 
 fn policy(idle_timeout: Duration, max_sessions: usize) -> SessionPolicy {
@@ -243,9 +243,9 @@ fn record(committed: &Committed) -> Applied {
 /// Positions of committed commands increase strictly, and each command is
 /// applied at the position reported in its result (G2).
 pub async fn positions_increase_and_match_apply_context<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, _clock) = start(new_log, SessionPolicy::default());
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
     let session = open(&log).await;
 
     let mut last = Position::default();
@@ -263,9 +263,9 @@ pub async fn positions_increase_and_match_apply_context<L: Log>(
 
 /// Commands are applied exactly in the order they were proposed (G2).
 pub async fn commands_are_applied_in_proposed_order<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, _clock) = start(new_log, SessionPolicy::default());
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
     let session = open(&log).await;
 
     let commands: Vec<Vec<u8>> = (1..=10u8).map(|n| vec![n; usize::from(n)]).collect();
@@ -279,9 +279,9 @@ pub async fn commands_are_applied_in_proposed_order<L: Log>(
 /// Retrying the last request of a session returns the original result and
 /// does not apply the command again (G2, exactly once).
 pub async fn retry_returns_the_original_result<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, _clock) = start(new_log, SessionPolicy::default());
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
     let session = open(&log).await;
 
     let first = propose(&log, session, 1, b"first").await;
@@ -296,9 +296,9 @@ pub async fn retry_returns_the_original_result<L: Log>(
 
 /// Interleaved sessions number their requests independently (G2).
 pub async fn sessions_are_independent<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, _clock) = start(new_log, SessionPolicy::default());
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
     let a = open(&log).await;
     let b = open(&log).await;
     assert_ne!(a, b, "sessions must have distinct ids");
@@ -323,9 +323,9 @@ pub async fn sessions_are_independent<L: Log>(
 
 /// A session that was never opened is reported as unknown.
 pub async fn unknown_session_is_reported<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, _clock) = start(new_log, SessionPolicy::default());
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
     let result = log
         .propose(
             SessionId::new(u128::MAX),
@@ -340,9 +340,9 @@ pub async fn unknown_session_is_reported<L: Log>(
 /// Once `propose` succeeds, the command is applied, visible to reads and
 /// reflected in the status (G3, G4).
 pub async fn acknowledged_command_is_visible<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, _clock) = start(new_log, SessionPolicy::default());
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
     let session = open(&log).await;
 
     for request in 1..=3_u64 {
@@ -361,9 +361,9 @@ pub async fn acknowledged_command_is_visible<L: Log>(
 
 /// Consensus time never decreases along the log.
 pub async fn consensus_time_never_decreases<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, clock) = start(new_log, SessionPolicy::default());
+    let (log, clock) = start(new_log, SessionPolicy::default()).await;
     let session = open(&log).await;
 
     let start = TestClock::START.as_unix_nanos();
@@ -389,9 +389,9 @@ pub async fn consensus_time_never_decreases<L: Log>(
 
 /// A state machine upgrade takes effect right after its position (G6).
 pub async fn upgrade_takes_effect_after_its_position<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, _clock) = start(new_log, SessionPolicy::default());
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
     let session = open(&log).await;
     let current = log.status().state_machine_version;
     let next = StateMachineVersion::new(current.get() + 1);
@@ -408,9 +408,11 @@ pub async fn upgrade_takes_effect_after_its_position<L: Log>(
 
 /// An idle session expires once more than the idle timeout has passed since
 /// its last activity, in consensus time.
-pub async fn idle_session_expires<L: Log>(new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L) {
+pub async fn idle_session_expires<L: Log>(
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
+) {
     let timeout = Duration::from_secs(10);
-    let (log, clock) = start(new_log, policy(timeout, 100));
+    let (log, clock) = start(new_log, policy(timeout, 100)).await;
     let session = open(&log).await;
     propose(&log, session, 1, b"first").await;
 
@@ -430,11 +432,11 @@ pub async fn idle_session_expires<L: Log>(new_log: &impl Fn(Probe, SessionPolicy
 /// Opening a session and applying new requests keep it alive; a retry
 /// answered with the stored result does not.
 pub async fn new_requests_renew_a_session<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
     let timeout = Duration::from_secs(10);
     let step = Duration::from_secs(6);
-    let (log, clock) = start(new_log, policy(timeout, 100));
+    let (log, clock) = start(new_log, policy(timeout, 100)).await;
     let session = open(&log).await;
 
     let mut last = None;
@@ -457,9 +459,9 @@ pub async fn new_requests_renew_a_session<L: Log>(
 /// When the session table is full, opening a session evicts the least
 /// recently active one.
 pub async fn least_recently_active_session_is_evicted<L: Log>(
-    new_log: &impl Fn(Probe, SessionPolicy, TestClock) -> L,
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
 ) {
-    let (log, clock) = start(new_log, policy(Duration::from_secs(3600), 2));
+    let (log, clock) = start(new_log, policy(Duration::from_secs(3600), 2)).await;
     let a = open(&log).await;
     clock.advance(Duration::from_secs(1));
     let b = open(&log).await;
@@ -480,7 +482,7 @@ pub async fn least_recently_active_session_is_evicted<L: Log>(
 /// Generates one `#[test]` per conformance scenario.
 ///
 /// - `new_log`: an expression of a type that implements
-///   `Fn(Probe, SessionPolicy, TestClock) -> L`, where `L` implements
+///   `AsyncFn(Probe, SessionPolicy, TestClock) -> L`, where `L` implements
 ///   [`Log`]. Each scenario calls it once to create a fresh log, which must
 ///   apply commands to the probe, expire sessions with the policy and take
 ///   consensus time from the clock.

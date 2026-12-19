@@ -147,6 +147,8 @@ The session table cannot grow forever. A **session policy** (ADR-0010) removes s
 
 Because both decisions depend only on positions and `ConsensusTime`, every replica removes the same sessions at the same position; all replicas of a cluster must use the same policy. A request in an expired or evicted session fails with *unknown session*. Exactly-once application holds while the session lives: if a session expires between an *unknown outcome* and its retry, whether the command was applied can only be learned from the product's state.
 
+All of these decisions (duplicates, expiry, eviction and ordering) are taken when an entry is applied, from the log alone (ADR-0011). A retry may be written to the log more than once, for example after a failover; it is applied once, and every later copy returns the stored result.
+
 ### 6.5 Reads are linearizable only
 
 A read served by any member reflects every command committed before the read started. The member confirms with the primary which position it must have applied, waits until it has applied that position, and then serves the read. Lease-based reads and stale follower reads are deliberately left out of the contract: in a financial system a stale balance is an error, not an optimisation.
@@ -157,7 +159,7 @@ Clients can reach any member, usually through a load balancer. When a request ne
 
 ### 6.7 ConsensusTime
 
-The primary assigns a timestamp to each command before it is written to the log. The state machine receives it in `ApplyContext` and never reads a clock. Every replica therefore sees the same time for the same command. `ConsensusTime` is monotonic across epochs.
+The primary proposes a timestamp, read from its clock, with each entry it writes to the log. When the entry is applied, its effective `ConsensusTime` is the later of the proposed time and the last time applied (ADR-0011). The state machine receives it in `ApplyContext` and never reads a clock. Every replica therefore sees the same time for the same command, and `ConsensusTime` is monotonic across epochs even if a new primary's clock is behind.
 
 ## 7. Guarantees
 
@@ -229,7 +231,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 2. Linearizable reads served by followers: confirm the exact openraft mechanism.
 3. Forwarding to the primary: design inside the facade (openraft reports the known leader; forwarding is ours).
 4. openraft's `raft-kv-memstore-dedup` example: study it for the client sessions design.
-5. Default quorum configuration (majority or one of openraft's flexible quorum memberships) and the minimum cluster size.
+5. Default quorum configuration (majority or one of openraft's flexible quorum memberships) and the minimum cluster size. The first openraft implementation uses majority quorums with three voters; the default for production clusters remains open.
 6. Snapshot frequency and log compaction policy.
 7. Metrics and traces exposed by `status()` and by the facade.
 8. Request numbers out of sequence (neither the next request of the session nor the last one): the in-memory reference implementation rejects them with `Rejected`. Decide whether the contract requires that, and whether results of earlier requests must be kept.

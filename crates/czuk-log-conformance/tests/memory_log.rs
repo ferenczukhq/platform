@@ -21,7 +21,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 conformance_suite!(
-    new_log = |probe: Probe, policy: SessionPolicy, clock: TestClock| {
+    new_log = async |probe: Probe, policy: SessionPolicy, clock: TestClock| {
         MemoryLog::builder(probe)
             .clock(clock.reader())
             .session_policy(policy)

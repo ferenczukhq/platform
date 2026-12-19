@@ -1,22 +1,21 @@
 //! In-memory reference implementation of [`Log`].
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::future::{self, Future};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::format::{
-    EntryKind, EntryRecord, FormatError, Member, MemberRole, SessionRecord, SnapshotEnvelope,
+    EntryKind, EntryRecord, FormatError, MembershipRecord, MembershipState, NodeAddress,
+    SnapshotEnvelope,
 };
+use crate::replica::{Outcome, Replica, system_clock};
 use crate::{
-    ApplyContext, Committed, ConsensusTime, Epoch, Log, MembershipError, NodeId, Position,
-    ProposeError, ReadError, RequestNumber, RestoreError, Role, SessionId, SessionPolicy,
-    StateMachine, StateMachineVersion, Status,
+    Committed, ConsensusTime, Epoch, Log, MembershipError, NodeId, Position, ProposeError,
+    ReadError, RequestNumber, RestoreError, Role, SessionId, SessionPolicy, StateMachine,
+    StateMachineVersion, Status,
 };
 
 const NODE: NodeId = NodeId::new(1);
 const EPOCH: Epoch = Epoch::new(1);
-const INITIAL_VERSION: StateMachineVersion = StateMachineVersion::new(1);
 const STOPPED: &str = "log stopped after a state machine panic";
 const NO_MEMBERSHIP: &str = "not supported by the in-memory log";
 
@@ -35,9 +34,14 @@ type Clock = Box<dyn Fn() -> ConsensusTime + Send + Sync>;
 ///   already ready and need no async runtime.
 /// - Membership operations and [`Log::transfer_primary`] are not supported and
 ///   return [`MembershipError::Rejected`].
+/// - Entries are applied with the same [`Replica`] as every other
+///   implementation, so sessions, expiry and upgrades behave identically.
+///   Requests that would not be applied (duplicates, unknown sessions,
+///   out-of-order requests, upgrades that are not newer) are answered
+///   without being written to the log.
 /// - Client sessions expire and are evicted as the [`SessionPolicy`]
-///   describes. Expiry is checked whenever a session is opened or a command
-///   is proposed, at the consensus time an entry would receive at that moment.
+///   describes, at the consensus time an entry would receive when a session
+///   is opened or a command is proposed.
 /// - Nothing is written to disk, so guarantee G1 (durability) does not apply.
 ///   Entries are kept as frames of the storage [`format`](crate::format),
 ///   and [`MemoryLog::snapshot`] and [`MemoryLogBuilder::restore`] move the
@@ -85,13 +89,9 @@ impl<S: StateMachine> MemoryLogBuilder<S> {
     pub fn build(self) -> MemoryLog<S> {
         MemoryLog {
             inner: Mutex::new(Inner {
-                state_machine: self.state_machine,
+                replica: Replica::new(self.state_machine, self.session_policy),
                 entries: Vec::new(),
                 first_position: Position::default(),
-                applied: Position::default(),
-                sessions: Sessions::new(self.session_policy),
-                version: INITIAL_VERSION,
-                last_time: ConsensusTime::default(),
             }),
             clock: self.clock,
         }
@@ -104,7 +104,7 @@ impl<S: StateMachine> MemoryLogBuilder<S> {
     /// [`StateMachine::restore`], and the log continues at the position after
     /// the snapshot, with the snapshot's client sessions, state machine
     /// version and consensus time. Entries before the snapshot are not kept.
-    /// The snapshot's member list is not used: a `MemoryLog` always has a
+    /// The snapshot's membership is not used: a `MemoryLog` always has a
     /// single member.
     ///
     /// # Errors
@@ -115,18 +115,13 @@ impl<S: StateMachine> MemoryLogBuilder<S> {
     pub fn restore(self, snapshot: &[u8]) -> Result<MemoryLog<S>, RestoreError> {
         let envelope = SnapshotEnvelope::decode(snapshot)
             .map_err(|error| RestoreError::new(error.to_string()))?;
-        let sessions = Sessions::restore(self.session_policy, envelope.sessions)?;
-        let mut state_machine = self.state_machine;
-        state_machine.restore(&envelope.state)?;
+        let mut replica = Replica::new(self.state_machine, self.session_policy);
+        replica.restore(&envelope)?;
         Ok(MemoryLog {
             inner: Mutex::new(Inner {
-                state_machine,
+                replica,
                 entries: Vec::new(),
                 first_position: envelope.position,
-                applied: envelope.position,
-                sessions,
-                version: envelope.state_machine_version,
-                last_time: envelope.consensus_time,
             }),
             clock: self.clock,
         })
@@ -156,7 +151,7 @@ impl<S: StateMachine> MemoryLog<S> {
     pub fn builder(state_machine: S) -> MemoryLogBuilder<S> {
         MemoryLogBuilder {
             state_machine,
-            clock: Box::new(system_time),
+            clock: Box::new(system_clock),
             session_policy: SessionPolicy::default(),
         }
     }
@@ -177,20 +172,21 @@ impl<S: StateMachine> MemoryLog<S> {
         let inner = self
             .lock()
             .ok_or_else(|| ReadError::Rejected(STOPPED.into()))?;
-        SnapshotEnvelope {
-            position: inner.applied,
-            epoch: EPOCH,
-            consensus_time: inner.last_time,
-            state_machine_version: inner.version,
-            members: vec![Member {
-                node: NODE,
-                role: MemberRole::Voter,
-            }],
-            sessions: inner.sessions.export(),
-            state: inner.state_machine.snapshot(),
-        }
-        .encode()
-        .map_err(|error| ReadError::Rejected(error.to_string()))
+        let membership = MembershipState {
+            log_id: None,
+            membership: MembershipRecord {
+                configs: vec![vec![NODE]],
+                nodes: vec![NodeAddress {
+                    node: NODE,
+                    address: String::new(),
+                }],
+            },
+        };
+        inner
+            .replica
+            .snapshot(EPOCH, membership)
+            .encode()
+            .map_err(|error| ReadError::Rejected(error.to_string()))
     }
 
     /// Locks the state, or returns `None` if a state machine panic stopped
@@ -201,7 +197,7 @@ impl<S: StateMachine> MemoryLog<S> {
 
     /// Consensus time that an entry appended now would receive.
     fn now(&self, inner: &Inner<S>) -> ConsensusTime {
-        inner.last_time.max((self.clock)())
+        inner.replica.last_time().max((self.clock)())
     }
 
     fn open_session_now(&self) -> Result<SessionId, ProposeError> {
@@ -209,15 +205,7 @@ impl<S: StateMachine> MemoryLog<S> {
             .lock()
             .ok_or_else(|| ProposeError::Rejected(STOPPED.into()))?;
         let now = self.now(&inner);
-        inner.sessions.expire(now);
-        inner.sessions.make_room();
-        let position = inner
-            .append(EntryKind::OpenSession, now)
-            .map_err(rejected)?;
-        inner.applied = position;
-        let session = SessionId::new(u128::from(position.get()));
-        inner.sessions.open(session, now);
-        Ok(session)
+        inner.write(EntryKind::OpenSession, now)?.into_session()
     }
 
     fn propose_now(
@@ -230,70 +218,36 @@ impl<S: StateMachine> MemoryLog<S> {
             .lock()
             .ok_or_else(|| ProposeError::Rejected(STOPPED.into()))?;
         let now = self.now(&inner);
-        inner.sessions.expire(now);
-        let state = inner
-            .sessions
-            .get(session)
-            .ok_or(ProposeError::UnknownSession)?;
-        let last = state.last_request.get();
-        if request.get() == last
-            && let Some(result) = &state.last_result
-        {
-            return Ok(result.clone());
+        if let Err(outcome) = inner.replica.precheck(session, request, now) {
+            return outcome.into_committed();
         }
-        if last.checked_add(1) != Some(request.get()) {
-            return Err(ProposeError::Rejected(format!(
-                "request number {request} out of order in session {session}; expected {}",
-                last.saturating_add(1)
-            )));
-        }
-
-        let position = inner
-            .append(
-                EntryKind::Command {
-                    session,
-                    request,
-                    command: command.clone(),
-                },
-                now,
-            )
-            .map_err(rejected)?;
-        let ctx = ApplyContext::new(position, inner.last_time, inner.version);
-        let response = inner.state_machine.apply(&ctx, &command);
-        inner.applied = position;
-
-        let result = Committed::new(position, response);
-        let time = inner.last_time;
-        inner
-            .sessions
-            .record(session, request, result.clone(), time);
-        Ok(result)
+        let kind = EntryKind::Command {
+            session,
+            request,
+            command,
+        };
+        inner.write(kind, now)?.into_committed()
     }
 
     fn read_now(&self, query: &[u8]) -> Result<Vec<u8>, ReadError> {
         let inner = self
             .lock()
             .ok_or_else(|| ReadError::Rejected(STOPPED.into()))?;
-        Ok(inner.state_machine.query(query))
+        Ok(inner.replica.query(query))
     }
 
     fn propose_upgrade_now(&self, version: StateMachineVersion) -> Result<Position, ProposeError> {
         let mut inner = self
             .lock()
             .ok_or_else(|| ProposeError::Rejected(STOPPED.into()))?;
-        if version <= inner.version {
-            return Err(ProposeError::Rejected(format!(
-                "state machine version {version} is not newer than version {} in force",
-                inner.version
-            )));
+        let current = inner.replica.version();
+        if version <= current {
+            return Outcome::UpgradeRefused { current }.into_upgrade();
         }
         let now = self.now(&inner);
-        let position = inner
-            .append(EntryKind::Upgrade(version), now)
-            .map_err(rejected)?;
-        inner.version = version;
-        inner.applied = position;
-        Ok(position)
+        inner
+            .write(EntryKind::Upgrade(version), now)?
+            .into_upgrade()
     }
 }
 
@@ -359,42 +313,35 @@ impl<S: StateMachine> Log for MemoryLog<S> {
             EPOCH,
             primary,
             inner.committed(),
-            inner.applied,
-            inner.version,
+            inner.replica.applied(),
+            inner.replica.version(),
         )
     }
 }
 
 /// State of the log, guarded by a single mutex.
 struct Inner<S> {
-    state_machine: S,
+    replica: Replica<S>,
     /// Entries after `first_position`, as frames of the storage format.
     entries: Vec<Vec<u8>>,
     /// Position before the first kept entry: 0, or the position of the
     /// snapshot the log was restored from.
     first_position: Position,
-    applied: Position,
-    sessions: Sessions,
-    version: StateMachineVersion,
-    last_time: ConsensusTime,
 }
 
-impl<S> Inner<S> {
-    /// Encodes an entry stamped with consensus time, appends it and returns
-    /// its position. Nothing changes if the entry cannot be encoded.
-    fn append(&mut self, kind: EntryKind, now: ConsensusTime) -> Result<Position, FormatError> {
-        let consensus_time = self.last_time.max(now);
-        let position = Position::new(self.committed().get() + 1);
-        let frame = EntryRecord {
-            position,
+impl<S: StateMachine> Inner<S> {
+    /// Writes an entry at consensus time `now` and applies it. Nothing
+    /// changes if the entry cannot be encoded.
+    fn write(&mut self, kind: EntryKind, now: ConsensusTime) -> Result<Outcome, ProposeError> {
+        let record = EntryRecord {
+            position: Position::new(self.committed().get() + 1),
             epoch: EPOCH,
-            consensus_time,
+            consensus_time: now,
             kind,
-        }
-        .encode()?;
+        };
+        let frame = record.encode().map_err(rejected)?;
         self.entries.push(frame);
-        self.last_time = consensus_time;
-        Ok(position)
+        Ok(self.replica.apply(record.position, now, &record.kind))
     }
 
     /// Position of the last entry. With a single member, every appended entry
@@ -409,136 +356,6 @@ fn rejected(error: FormatError) -> ProposeError {
     ProposeError::Rejected(error.to_string())
 }
 
-/// The client session table, with an index by last activity for expiry and
-/// eviction.
-struct Sessions {
-    policy: SessionPolicy,
-    table: BTreeMap<SessionId, Session>,
-    by_activity: BTreeSet<(ConsensusTime, SessionId)>,
-}
-
-/// Last request of a client session, its result and the consensus time of
-/// the session's last activity.
-struct Session {
-    last_request: RequestNumber,
-    last_result: Option<Committed>,
-    last_activity: ConsensusTime,
-}
-
-impl Sessions {
-    fn new(policy: SessionPolicy) -> Self {
-        Self {
-            policy,
-            table: BTreeMap::new(),
-            by_activity: BTreeSet::new(),
-        }
-    }
-
-    fn get(&self, session: SessionId) -> Option<&Session> {
-        self.table.get(&session)
-    }
-
-    /// Removes sessions idle for more than the policy's timeout at `now`.
-    fn expire(&mut self, now: ConsensusTime) {
-        let timeout = u64::try_from(self.policy.idle_timeout().as_nanos()).unwrap_or(u64::MAX);
-        while let Some(&(last_activity, session)) = self.by_activity.first() {
-            let idle = now
-                .as_unix_nanos()
-                .saturating_sub(last_activity.as_unix_nanos());
-            if idle <= timeout {
-                break;
-            }
-            self.by_activity.pop_first();
-            self.table.remove(&session);
-        }
-    }
-
-    /// Evicts the least recently active sessions until a new one fits.
-    fn make_room(&mut self) {
-        while self.table.len() >= self.policy.max_sessions().get() {
-            let Some((_, session)) = self.by_activity.pop_first() else {
-                break;
-            };
-            self.table.remove(&session);
-        }
-    }
-
-    fn open(&mut self, session: SessionId, now: ConsensusTime) {
-        self.table.insert(
-            session,
-            Session {
-                last_request: RequestNumber::default(),
-                last_result: None,
-                last_activity: now,
-            },
-        );
-        self.by_activity.insert((now, session));
-    }
-
-    /// The sessions as stored in a snapshot, in ascending session order.
-    fn export(&self) -> Vec<SessionRecord> {
-        self.table
-            .iter()
-            .map(|(&session, state)| SessionRecord {
-                session,
-                last_request: state.last_request,
-                last_activity: state.last_activity,
-                last_result: state.last_result.clone(),
-            })
-            .collect()
-    }
-
-    /// Rebuilds the table from a snapshot.
-    fn restore(policy: SessionPolicy, records: Vec<SessionRecord>) -> Result<Self, RestoreError> {
-        let mut sessions = Self::new(policy);
-        for record in records {
-            if sessions.table.contains_key(&record.session) {
-                return Err(RestoreError::new("duplicate session in snapshot"));
-            }
-            sessions
-                .by_activity
-                .insert((record.last_activity, record.session));
-            sessions.table.insert(
-                record.session,
-                Session {
-                    last_request: record.last_request,
-                    last_result: record.last_result,
-                    last_activity: record.last_activity,
-                },
-            );
-        }
-        Ok(sessions)
-    }
-
-    /// Records a newly applied request, which counts as activity.
-    fn record(
-        &mut self,
-        session: SessionId,
-        request: RequestNumber,
-        result: Committed,
-        now: ConsensusTime,
-    ) {
-        if let Some(state) = self.table.get_mut(&session) {
-            self.by_activity.remove(&(state.last_activity, session));
-            self.by_activity.insert((now, session));
-            state.last_request = request;
-            state.last_result = Some(result);
-            state.last_activity = now;
-        }
-    }
-}
-
-/// Reads the system clock. Times before the Unix epoch read as zero; times
-/// beyond `u64` nanoseconds (year 2554) saturate.
-fn system_time() -> ConsensusTime {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
-        });
-    ConsensusTime::from_unix_nanos(nanos)
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
@@ -550,7 +367,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::RestoreError;
+    use crate::ApplyContext;
+    use crate::format::SessionRecord;
 
     /// Polls a future once. `MemoryLog` futures are always ready.
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -1043,8 +861,8 @@ mod tests {
             position: Position::new(3),
             epoch: EPOCH,
             consensus_time: ConsensusTime::from_unix_nanos(1),
-            state_machine_version: INITIAL_VERSION,
-            members: Vec::new(),
+            state_machine_version: crate::replica::INITIAL_VERSION,
+            membership: MembershipState::default(),
             sessions: Vec::new(),
             state: b"bad".to_vec(),
         };
@@ -1065,8 +883,8 @@ mod tests {
             position: Position::new(1),
             epoch: EPOCH,
             consensus_time: ConsensusTime::from_unix_nanos(1),
-            state_machine_version: INITIAL_VERSION,
-            members: Vec::new(),
+            state_machine_version: crate::replica::INITIAL_VERSION,
+            membership: MembershipState::default(),
             sessions: vec![session.clone(), session],
             state: 0_u64.to_be_bytes().to_vec(),
         };
