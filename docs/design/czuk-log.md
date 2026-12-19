@@ -185,6 +185,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 - `czuk-log` serializes everything openraft asks it to persist. The on-disk format belongs to `czuk-log`, not to the consensus library.
 - Every log entry and every snapshot carries a **format version** and a **checksum**.
 - A snapshot is an **envelope** containing: position, membership, last `ConsensusTime`, state machine version, client session table, and the product's opaque state. The envelope is the portable unit across versions and protocols.
+- The bytes of entries and snapshots are specified in [czuk-log storage format](czuk-log-storage-format.md) (version 1).
 
 ## 10. Transport
 

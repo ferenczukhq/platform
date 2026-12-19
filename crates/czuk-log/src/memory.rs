@@ -5,10 +5,13 @@ use std::future::{self, Future};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::format::{
+    EntryKind, EntryRecord, FormatError, Member, MemberRole, SessionRecord, SnapshotEnvelope,
+};
 use crate::{
     ApplyContext, Committed, ConsensusTime, Epoch, Log, MembershipError, NodeId, Position,
-    ProposeError, ReadError, RequestNumber, Role, SessionId, SessionPolicy, StateMachine,
-    StateMachineVersion, Status,
+    ProposeError, ReadError, RequestNumber, RestoreError, Role, SessionId, SessionPolicy,
+    StateMachine, StateMachineVersion, Status,
 };
 
 const NODE: NodeId = NodeId::new(1);
@@ -35,8 +38,11 @@ type Clock = Box<dyn Fn() -> ConsensusTime + Send + Sync>;
 /// - Client sessions expire and are evicted as the [`SessionPolicy`]
 ///   describes. Expiry is checked whenever a session is opened or a command
 ///   is proposed, at the consensus time an entry would receive at that moment.
-/// - Nothing survives the process: guarantee G1 (durability) and G5 (storage
-///   integrity) do not apply.
+/// - Nothing is written to disk, so guarantee G1 (durability) does not apply.
+///   Entries are kept as frames of the storage [`format`](crate::format),
+///   and [`MemoryLog::snapshot`] and [`MemoryLogBuilder::restore`] move the
+///   whole state through a checksummed snapshot envelope: a corrupted
+///   snapshot is refused, never restored (guarantee G5).
 ///
 /// If the state machine panics, the panic reaches the caller and the log
 /// stops: every later operation is rejected and [`Log::status`] reports
@@ -75,12 +81,13 @@ impl<S: StateMachine> MemoryLogBuilder<S> {
         self
     }
 
-    /// Creates the log.
+    /// Creates an empty log.
     pub fn build(self) -> MemoryLog<S> {
         MemoryLog {
             inner: Mutex::new(Inner {
                 state_machine: self.state_machine,
                 entries: Vec::new(),
+                first_position: Position::default(),
                 applied: Position::default(),
                 sessions: Sessions::new(self.session_policy),
                 version: INITIAL_VERSION,
@@ -88,6 +95,41 @@ impl<S: StateMachine> MemoryLogBuilder<S> {
             }),
             clock: self.clock,
         }
+    }
+
+    /// Creates a log that resumes from a snapshot taken with
+    /// [`MemoryLog::snapshot`].
+    ///
+    /// The product's state is restored with
+    /// [`StateMachine::restore`], and the log continues at the position after
+    /// the snapshot, with the snapshot's client sessions, state machine
+    /// version and consensus time. Entries before the snapshot are not kept.
+    /// The snapshot's member list is not used: a `MemoryLog` always has a
+    /// single member.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestoreError`] if the snapshot is corrupted, truncated or of
+    /// an unknown format version, or if the state machine cannot restore the
+    /// product's state.
+    pub fn restore(self, snapshot: &[u8]) -> Result<MemoryLog<S>, RestoreError> {
+        let envelope = SnapshotEnvelope::decode(snapshot)
+            .map_err(|error| RestoreError::new(error.to_string()))?;
+        let sessions = Sessions::restore(self.session_policy, envelope.sessions)?;
+        let mut state_machine = self.state_machine;
+        state_machine.restore(&envelope.state)?;
+        Ok(MemoryLog {
+            inner: Mutex::new(Inner {
+                state_machine,
+                entries: Vec::new(),
+                first_position: envelope.position,
+                applied: envelope.position,
+                sessions,
+                version: envelope.state_machine_version,
+                last_time: envelope.consensus_time,
+            }),
+            clock: self.clock,
+        })
     }
 }
 
@@ -119,6 +161,38 @@ impl<S: StateMachine> MemoryLog<S> {
         }
     }
 
+    /// Takes a snapshot of the log at the last applied position.
+    ///
+    /// The snapshot is a [`SnapshotEnvelope`] frame of the storage
+    /// [`format`](crate::format): position, consensus time, state machine
+    /// version, the single member, the client sessions and the product's
+    /// state from [`StateMachine::snapshot`]. Resume from it with
+    /// [`MemoryLogBuilder::restore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReadError::Rejected`] if a state machine panic stopped the
+    /// log, or if the snapshot is too large to encode.
+    pub fn snapshot(&self) -> Result<Vec<u8>, ReadError> {
+        let inner = self
+            .lock()
+            .ok_or_else(|| ReadError::Rejected(STOPPED.into()))?;
+        SnapshotEnvelope {
+            position: inner.applied,
+            epoch: EPOCH,
+            consensus_time: inner.last_time,
+            state_machine_version: inner.version,
+            members: vec![Member {
+                node: NODE,
+                role: MemberRole::Voter,
+            }],
+            sessions: inner.sessions.export(),
+            state: inner.state_machine.snapshot(),
+        }
+        .encode()
+        .map_err(|error| ReadError::Rejected(error.to_string()))
+    }
+
     /// Locks the state, or returns `None` if a state machine panic stopped
     /// the log.
     fn lock(&self) -> Option<MutexGuard<'_, Inner<S>>> {
@@ -137,7 +211,9 @@ impl<S: StateMachine> MemoryLog<S> {
         let now = self.now(&inner);
         inner.sessions.expire(now);
         inner.sessions.make_room();
-        let position = inner.append(EntryKind::OpenSession, now);
+        let position = inner
+            .append(EntryKind::OpenSession, now)
+            .map_err(rejected)?;
         inner.applied = position;
         let session = SessionId::new(u128::from(position.get()));
         inner.sessions.open(session, now);
@@ -172,14 +248,16 @@ impl<S: StateMachine> MemoryLog<S> {
             )));
         }
 
-        let position = inner.append(
-            EntryKind::Command {
-                session,
-                request,
-                command: command.clone(),
-            },
-            now,
-        );
+        let position = inner
+            .append(
+                EntryKind::Command {
+                    session,
+                    request,
+                    command: command.clone(),
+                },
+                now,
+            )
+            .map_err(rejected)?;
         let ctx = ApplyContext::new(position, inner.last_time, inner.version);
         let response = inner.state_machine.apply(&ctx, &command);
         inner.applied = position;
@@ -210,7 +288,9 @@ impl<S: StateMachine> MemoryLog<S> {
             )));
         }
         let now = self.now(&inner);
-        let position = inner.append(EntryKind::Upgrade(version), now);
+        let position = inner
+            .append(EntryKind::Upgrade(version), now)
+            .map_err(rejected)?;
         inner.version = version;
         inner.applied = position;
         Ok(position)
@@ -288,7 +368,11 @@ impl<S: StateMachine> Log for MemoryLog<S> {
 /// State of the log, guarded by a single mutex.
 struct Inner<S> {
     state_machine: S,
-    entries: Vec<Entry>,
+    /// Entries after `first_position`, as frames of the storage format.
+    entries: Vec<Vec<u8>>,
+    /// Position before the first kept entry: 0, or the position of the
+    /// snapshot the log was restored from.
+    first_position: Position,
     applied: Position,
     sessions: Sessions,
     version: StateMachineVersion,
@@ -296,40 +380,33 @@ struct Inner<S> {
 }
 
 impl<S> Inner<S> {
-    /// Appends an entry stamped with consensus time and returns its position.
-    fn append(&mut self, kind: EntryKind, now: ConsensusTime) -> Position {
-        self.last_time = self.last_time.max(now);
-        self.entries.push(Entry {
-            consensus_time: self.last_time,
+    /// Encodes an entry stamped with consensus time, appends it and returns
+    /// its position. Nothing changes if the entry cannot be encoded.
+    fn append(&mut self, kind: EntryKind, now: ConsensusTime) -> Result<Position, FormatError> {
+        let consensus_time = self.last_time.max(now);
+        let position = Position::new(self.committed().get() + 1);
+        let frame = EntryRecord {
+            position,
+            epoch: EPOCH,
+            consensus_time,
             kind,
-        });
-        self.committed()
+        }
+        .encode()?;
+        self.entries.push(frame);
+        self.last_time = consensus_time;
+        Ok(position)
     }
 
     /// Position of the last entry. With a single member, every appended entry
     /// is committed.
     fn committed(&self) -> Position {
-        Position::new(self.entries.len() as u64)
+        Position::new(self.first_position.get() + self.entries.len() as u64)
     }
 }
 
-/// An entry of the log. Entries are kept, though nothing reads them yet, to
-/// mirror what a durable implementation stores.
-#[allow(dead_code, reason = "entries mirror what a durable log stores")]
-struct Entry {
-    consensus_time: ConsensusTime,
-    kind: EntryKind,
-}
-
-#[allow(dead_code, reason = "entries mirror what a durable log stores")]
-enum EntryKind {
-    OpenSession,
-    Command {
-        session: SessionId,
-        request: RequestNumber,
-        command: Vec<u8>,
-    },
-    Upgrade(StateMachineVersion),
+/// A proposal that could not be written to the log.
+fn rejected(error: FormatError) -> ProposeError {
+    ProposeError::Rejected(error.to_string())
 }
 
 /// The client session table, with an index by last activity for expiry and
@@ -396,6 +473,41 @@ impl Sessions {
             },
         );
         self.by_activity.insert((now, session));
+    }
+
+    /// The sessions as stored in a snapshot, in ascending session order.
+    fn export(&self) -> Vec<SessionRecord> {
+        self.table
+            .iter()
+            .map(|(&session, state)| SessionRecord {
+                session,
+                last_request: state.last_request,
+                last_activity: state.last_activity,
+                last_result: state.last_result.clone(),
+            })
+            .collect()
+    }
+
+    /// Rebuilds the table from a snapshot.
+    fn restore(policy: SessionPolicy, records: Vec<SessionRecord>) -> Result<Self, RestoreError> {
+        let mut sessions = Self::new(policy);
+        for record in records {
+            if sessions.table.contains_key(&record.session) {
+                return Err(RestoreError::new("duplicate session in snapshot"));
+            }
+            sessions
+                .by_activity
+                .insert((record.last_activity, record.session));
+            sessions.table.insert(
+                record.session,
+                Session {
+                    last_request: record.last_request,
+                    last_result: record.last_result,
+                    last_activity: record.last_activity,
+                },
+            );
+        }
+        Ok(sessions)
     }
 
     /// Records a newly applied request, which counts as activity.
@@ -478,8 +590,12 @@ mod tests {
             self.applied.to_be_bytes().to_vec()
         }
 
-        fn restore(&mut self, _snapshot: &[u8]) -> Result<(), RestoreError> {
-            Err(RestoreError::new("not used"))
+        fn restore(&mut self, snapshot: &[u8]) -> Result<(), RestoreError> {
+            let bytes: [u8; 8] = snapshot
+                .try_into()
+                .map_err(|_| RestoreError::new("recorder state must be 8 bytes"))?;
+            self.applied = u64::from_be_bytes(bytes);
+            Ok(())
         }
     }
 
@@ -803,5 +919,169 @@ mod tests {
         advance(&now, 3600 * SECOND + 1);
         let error = block_on(log.propose(session, request(2), Vec::new())).unwrap_err();
         assert_eq!(error, ProposeError::UnknownSession);
+    }
+
+    #[test]
+    fn entries_are_stored_as_frames_of_the_storage_format() {
+        let log = MemoryLog::with_clock(Recorder::default(), fixed_clock(7));
+        let session = block_on(log.open_session()).unwrap();
+        block_on(log.propose(session, request(1), b"cmd".to_vec())).unwrap();
+        block_on(log.propose_upgrade(StateMachineVersion::new(2))).unwrap();
+
+        let inner = log.inner.lock().unwrap();
+        let records: Vec<EntryRecord> = inner
+            .entries
+            .iter()
+            .map(|frame| EntryRecord::decode(frame).unwrap())
+            .collect();
+        let at = |position, kind| EntryRecord {
+            position: Position::new(position),
+            epoch: EPOCH,
+            consensus_time: ConsensusTime::from_unix_nanos(7),
+            kind,
+        };
+        assert_eq!(
+            records,
+            [
+                at(1, EntryKind::OpenSession),
+                at(
+                    2,
+                    EntryKind::Command {
+                        session,
+                        request: request(1),
+                        command: b"cmd".to_vec(),
+                    },
+                ),
+                at(3, EntryKind::Upgrade(StateMachineVersion::new(2))),
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_continues_the_log_after_the_snapshot() {
+        let original = MemoryLog::with_clock(Recorder::default(), fixed_clock(5 * SECOND));
+        let session = block_on(original.open_session()).unwrap();
+        block_on(original.propose(session, request(1), Vec::new())).unwrap();
+        let last = block_on(original.propose(session, request(2), Vec::new())).unwrap();
+        block_on(original.propose_upgrade(StateMachineVersion::new(2))).unwrap();
+        let snapshot = original.snapshot().unwrap();
+
+        let restored = MemoryLog::builder(Recorder::default())
+            .clock(fixed_clock(5 * SECOND))
+            .restore(&snapshot)
+            .unwrap();
+        assert_eq!(restored.status(), original.status());
+        assert_eq!(applied(&restored), 2);
+
+        let retry = block_on(restored.propose(session, request(2), Vec::new())).unwrap();
+        assert_eq!(retry, last);
+
+        let next = block_on(restored.propose(session, request(3), Vec::new())).unwrap();
+        assert_eq!(next.position, Position::new(5));
+        assert_eq!(context(&next).2, 2);
+        assert_eq!(applied(&restored), 3);
+
+        let other = block_on(restored.open_session()).unwrap();
+        assert_eq!(other, SessionId::new(6));
+    }
+
+    #[test]
+    fn restore_keeps_consensus_time_and_session_activity() {
+        let (original, now) = manual_log(10, 100);
+        let session = block_on(original.open_session()).unwrap();
+        advance(&now, 5 * SECOND);
+        block_on(original.propose(session, request(1), Vec::new())).unwrap();
+        let snapshot = original.snapshot().unwrap();
+
+        let clock = Arc::new(AtomicU64::new(0));
+        let reader = Arc::clone(&clock);
+        let restored = MemoryLog::builder(Recorder::default())
+            .clock(move || ConsensusTime::from_unix_nanos(reader.load(Ordering::SeqCst)))
+            .session_policy(SessionPolicy::new(
+                Duration::from_secs(10),
+                NonZeroUsize::new(100).unwrap(),
+            ))
+            .restore(&snapshot)
+            .unwrap();
+
+        let committed = block_on(restored.propose(session, request(2), Vec::new())).unwrap();
+        assert_eq!(
+            context(&committed).1,
+            6 * SECOND,
+            "clock behind the snapshot"
+        );
+
+        clock.store(6 * SECOND + 10 * SECOND + 1, Ordering::SeqCst);
+        let error = block_on(restored.propose(session, request(3), Vec::new())).unwrap_err();
+        assert_eq!(error, ProposeError::UnknownSession);
+    }
+
+    #[test]
+    fn corrupted_snapshot_is_refused() {
+        let log = MemoryLog::new(Recorder::default());
+        let session = block_on(log.open_session()).unwrap();
+        block_on(log.propose(session, request(1), Vec::new())).unwrap();
+        let snapshot = log.snapshot().unwrap();
+
+        for index in [0, 10, snapshot.len() / 2, snapshot.len() - 1] {
+            let mut corrupted = snapshot.clone();
+            corrupted[index] ^= 0x01;
+            let result = MemoryLog::builder(Recorder::default()).restore(&corrupted);
+            assert!(result.is_err(), "corruption at byte {index} not refused");
+        }
+        let truncated = &snapshot[..snapshot.len() - 1];
+        assert!(
+            MemoryLog::builder(Recorder::default())
+                .restore(truncated)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn product_restore_error_is_returned() {
+        let envelope = SnapshotEnvelope {
+            position: Position::new(3),
+            epoch: EPOCH,
+            consensus_time: ConsensusTime::from_unix_nanos(1),
+            state_machine_version: INITIAL_VERSION,
+            members: Vec::new(),
+            sessions: Vec::new(),
+            state: b"bad".to_vec(),
+        };
+        let result = MemoryLog::builder(Recorder::default()).restore(&envelope.encode().unwrap());
+        let error = result.err().expect("restore must fail");
+        assert_eq!(error, RestoreError::new("recorder state must be 8 bytes"));
+    }
+
+    #[test]
+    fn duplicate_sessions_in_a_snapshot_are_refused() {
+        let session = SessionRecord {
+            session: SessionId::new(1),
+            last_request: request(0),
+            last_activity: ConsensusTime::from_unix_nanos(1),
+            last_result: None,
+        };
+        let envelope = SnapshotEnvelope {
+            position: Position::new(1),
+            epoch: EPOCH,
+            consensus_time: ConsensusTime::from_unix_nanos(1),
+            state_machine_version: INITIAL_VERSION,
+            members: Vec::new(),
+            sessions: vec![session.clone(), session],
+            state: 0_u64.to_be_bytes().to_vec(),
+        };
+        let result = MemoryLog::builder(Recorder::default()).restore(&envelope.encode().unwrap());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn snapshot_of_a_stopped_log_is_rejected() {
+        let log = MemoryLog::new(Recorder::default());
+        let session = block_on(log.open_session()).unwrap();
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            block_on(log.propose(session, request(1), b"panic".to_vec()))
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(log.snapshot(), Err(ReadError::Rejected(STOPPED.into())));
     }
 }

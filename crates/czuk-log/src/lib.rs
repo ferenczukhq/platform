@@ -37,6 +37,7 @@
 //! - [Architecture decision records](https://github.com/ferenczukhq/platform/tree/main/docs/adr)
 
 mod error;
+pub mod format;
 mod log;
 mod memory;
 mod session;
