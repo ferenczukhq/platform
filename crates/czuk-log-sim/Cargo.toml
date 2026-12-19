@@ -1,0 +1,18 @@
+[package]
+name = "czuk-log-sim"
+description = "Deterministic simulation of czuk-log clusters under injected faults."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+czuk-log = { path = "../czuk-log" }
+czuk-log-conformance = { path = "../czuk-log-conformance" }
+czuk-log-raft = { path = "../czuk-log-raft" }
+tokio = { version = "1", features = ["rt", "time", "test-util"] }
+
+[lints]
+workspace = true

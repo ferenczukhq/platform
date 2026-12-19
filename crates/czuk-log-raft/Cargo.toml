@@ -12,11 +12,12 @@ publish.workspace = true
 czuk-log = { path = "../czuk-log" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
+openraft-rt-tokio = "=0.10.2"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 czuk-log-conformance = { path = "../czuk-log-conformance" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

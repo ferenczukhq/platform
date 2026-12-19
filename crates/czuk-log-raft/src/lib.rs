@@ -12,15 +12,27 @@
 //! # Status
 //!
 //! Early development. [`LocalCluster`] runs every replica in one process,
-//! with an in-process network and in-memory storage, and majority quorums.
-//! Only the primary serves requests; forwarding, a network transport,
-//! durable storage and membership changes are not implemented yet.
+//! with an in-process network, storage kept in memory and majority quorums,
+//! and injects faults for tests and simulations. Only the primary serves
+//! requests; forwarding, a network transport, durable storage and
+//! membership changes are not implemented yet.
+//!
+//! openraft runs on tokio, with a watch channel that wakes waiting tasks in
+//! a fixed order. With [`LocalClusterBuilder::deterministic`], on a
+//! single-threaded runtime with paused time, the same seed then gives the
+//! same run.
 
+mod cluster;
 mod config;
+mod disk;
 mod log_store;
 mod machine;
 mod raft_log;
+mod rng;
 mod router;
+mod runtime;
 
+pub use cluster::{ClusterError, LocalCluster, LocalClusterBuilder};
 pub use config::{Proposal, TypeConfig};
-pub use raft_log::{ClusterError, LocalCluster, LocalClusterBuilder, RaftLog};
+pub use raft_log::RaftLog;
+pub use router::NetworkFaults;

@@ -1,9 +1,11 @@
 //! An in-process network: replicas call each other's openraft handles
-//! directly. Nodes can be isolated and reconnected, for tests.
+//! directly. For tests and simulations, members can be isolated, and
+//! messages can be lost or delayed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use czuk_log::StateMachine;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -16,9 +18,21 @@ use openraft::{BasicNode, Raft, RaftNetworkV2};
 
 use crate::config::{Snapshot, TypeConfig};
 use crate::machine::Machine;
+use crate::rng::SplitMix64;
 
 type Vote = <TypeConfig as openraft::RaftTypeConfig>::Vote;
 type RaftOf<S> = Raft<TypeConfig, Machine<S>>;
+
+/// Faults the in-process network injects into messages between members.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkFaults {
+    /// Chance, in thousandths, that a message is lost. Half of the losses
+    /// drop the request before it is delivered; the other half drop the
+    /// reply after the receiver handled the request.
+    pub loss_permille: u16,
+    /// Each delivered message is delayed by a random time up to this one.
+    pub max_delay: Duration,
+}
 
 /// Routes messages between the replicas of one process.
 pub(crate) struct Router<S: StateMachine> {
@@ -36,14 +50,26 @@ impl<S: StateMachine> Clone for Router<S> {
 struct RouterInner<S: StateMachine> {
     nodes: BTreeMap<u64, RaftOf<S>>,
     isolated: BTreeSet<u64>,
+    faults: NetworkFaults,
+    rng: SplitMix64,
+}
+
+/// Where and how one message is delivered.
+struct Route<S: StateMachine> {
+    raft: RaftOf<S>,
+    delay: Duration,
+    lose_reply: bool,
 }
 
 impl<S: StateMachine> Router<S> {
-    pub(crate) fn new() -> Self {
+    /// A router whose random faults follow from `seed`.
+    pub(crate) fn new(seed: u64) -> Self {
         Self {
             inner: Arc::new(Mutex::new(RouterInner {
                 nodes: BTreeMap::new(),
                 isolated: BTreeSet::new(),
+                faults: NetworkFaults::default(),
+                rng: SplitMix64::new(seed),
             })),
         }
     }
@@ -56,6 +82,14 @@ impl<S: StateMachine> Router<S> {
 
     pub(crate) fn add(&self, node: u64, raft: RaftOf<S>) {
         self.lock().nodes.insert(node, raft);
+    }
+
+    pub(crate) fn remove(&self, node: u64) {
+        self.lock().nodes.remove(&node);
+    }
+
+    pub(crate) fn set_faults(&self, faults: NetworkFaults) {
+        self.lock().faults = faults;
     }
 
     pub(crate) fn isolate(&self, node: u64) {
@@ -74,19 +108,36 @@ impl<S: StateMachine> Router<S> {
         }
     }
 
-    /// The handle of `target`, if `source` can reach it.
-    fn route(&self, source: u64, target: u64) -> Result<RaftOf<S>, Unreachable<TypeConfig>> {
-        let inner = self.lock();
+    /// How a message from `source` reaches `target`, if it does.
+    fn route(&self, source: u64, target: u64) -> Result<Route<S>, Unreachable<TypeConfig>> {
+        let mut inner = self.lock();
         if inner.isolated.contains(&source) || inner.isolated.contains(&target) {
             return Err(unreachable(format!(
                 "node {source} cannot reach node {target}"
             )));
         }
-        inner
+        let raft = inner
             .nodes
             .get(&target)
             .cloned()
-            .ok_or_else(|| unreachable(format!("node {target} is unknown")))
+            .ok_or_else(|| unreachable(format!("node {target} is down")))?;
+        let faults = inner.faults;
+        let lost = faults.loss_permille > 0 && inner.rng.chance(faults.loss_permille);
+        let lose_reply = lost && inner.rng.below(2) == 0;
+        if lost && !lose_reply {
+            return Err(unreachable(format!(
+                "message from node {source} to node {target} lost"
+            )));
+        }
+        let delay = match u64::try_from(faults.max_delay.as_millis()) {
+            Ok(max) if max > 0 => Duration::from_millis(inner.rng.below(max + 1)),
+            _ => Duration::ZERO,
+        };
+        Ok(Route {
+            raft,
+            delay,
+            lose_reply,
+        })
     }
 }
 
@@ -121,8 +172,30 @@ pub(crate) struct Connection<S: StateMachine> {
 }
 
 impl<S: StateMachine> Connection<S> {
-    fn route(&self) -> Result<RaftOf<S>, Unreachable<TypeConfig>> {
-        self.router.route(self.source, self.target)
+    /// Delivers one message: waits for the simulated delay, hands the
+    /// message to the receiver, and may still lose the reply.
+    async fn deliver<T, E, F>(
+        &self,
+        send: impl FnOnce(RaftOf<S>) -> F,
+    ) -> Result<T, Unreachable<TypeConfig>>
+    where
+        F: Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
+        let route = self.router.route(self.source, self.target)?;
+        if !route.delay.is_zero() {
+            tokio::time::sleep(route.delay).await;
+        }
+        let reply = send(route.raft)
+            .await
+            .map_err(|error| unreachable(error.to_string()))?;
+        if route.lose_reply {
+            return Err(unreachable(format!(
+                "reply from node {} to node {} lost",
+                self.target, self.source
+            )));
+        }
+        Ok(reply)
     }
 }
 
@@ -134,10 +207,9 @@ impl<S: StateMachine> RaftNetworkV2<TypeConfig> for Connection<S> {
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        let raft = self.route()?;
-        raft.append_entries(rpc)
+        self.deliver(|raft| async move { raft.append_entries(rpc).await })
             .await
-            .map_err(|error| RPCError::Unreachable(unreachable(error.to_string())))
+            .map_err(RPCError::Unreachable)
     }
 
     async fn vote(
@@ -145,10 +217,9 @@ impl<S: StateMachine> RaftNetworkV2<TypeConfig> for Connection<S> {
         rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let raft = self.route()?;
-        raft.vote(rpc)
+        self.deliver(|raft| async move { raft.vote(rpc).await })
             .await
-            .map_err(|error| RPCError::Unreachable(unreachable(error.to_string())))
+            .map_err(RPCError::Unreachable)
     }
 
     async fn full_snapshot(
@@ -158,10 +229,9 @@ impl<S: StateMachine> RaftNetworkV2<TypeConfig> for Connection<S> {
         _cancel: impl Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let raft = self.route()?;
-        raft.install_full_snapshot(vote, snapshot)
+        self.deliver(|raft| async move { raft.install_full_snapshot(vote, snapshot).await })
             .await
-            .map_err(|error| StreamingError::Unreachable(unreachable(error.to_string())))
+            .map_err(StreamingError::Unreachable)
     }
 
     async fn transfer_leader(
@@ -169,9 +239,8 @@ impl<S: StateMachine> RaftNetworkV2<TypeConfig> for Connection<S> {
         req: TransferLeaderRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let raft = self.route()?;
-        raft.handle_transfer_leader(req)
+        self.deliver(|raft| async move { raft.handle_transfer_leader(req).await })
             .await
-            .map_err(|error| RPCError::Unreachable(unreachable(error.to_string())))
+            .map_err(RPCError::Unreachable)
     }
 }

@@ -45,6 +45,20 @@ fn decode(frame: &[u8]) -> Result<Entry, io::Error> {
     from_record(record).map_err(invalid_data)
 }
 
+impl LogStore {
+    /// Flips one bit in the middle of the stored frame at `position`, to
+    /// simulate disk corruption. Returns whether such a frame exists.
+    pub(crate) fn corrupt(&self, position: u64) -> bool {
+        let mut inner = self.lock();
+        let Some(frame) = inner.frames.get_mut(&position) else {
+            return false;
+        };
+        let middle = frame.len() / 2;
+        frame[middle] ^= 0x01;
+        true
+    }
+}
+
 impl RaftLogReader<TypeConfig> for LogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,

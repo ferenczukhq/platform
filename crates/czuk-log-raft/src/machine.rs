@@ -14,6 +14,7 @@ use openraft::{OptionalSend, RaftSnapshotBuilder};
 use crate::config::{
     LogId, Payload, StoredMembership, TypeConfig, epoch_of, invalid_data, to_membership_record,
 };
+use crate::disk::SnapshotSlot;
 
 type SnapshotOf = crate::config::Snapshot;
 type MetaOf = crate::config::SnapshotMeta;
@@ -35,24 +36,37 @@ struct MachineInner<S> {
     replica: Replica<S>,
     last_applied: Option<LogId>,
     membership: StoredMembership,
-    current_snapshot: Option<(MetaOf, Vec<u8>)>,
+    /// The last snapshot, kept on the member's disk.
+    snapshot: SnapshotSlot,
     /// Snapshots installed from another replica, for tests.
     #[cfg(test)]
     installed: u64,
 }
 
 impl<S: StateMachine> Machine<S> {
-    pub(crate) fn new(replica: Replica<S>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MachineInner {
-                replica,
-                last_applied: None,
-                membership: StoredMembership::default(),
-                current_snapshot: None,
-                #[cfg(test)]
-                installed: 0,
-            })),
+    /// Creates the state machine of a member whose last snapshot is in
+    /// `snapshot`: an empty slot for a new member, or the slot left on disk
+    /// by a member that crashed, whose state is then restored from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stored snapshot cannot be restored.
+    pub(crate) fn recover(replica: Replica<S>, snapshot: SnapshotSlot) -> Result<Self, io::Error> {
+        let stored = lock_slot(&snapshot).clone();
+        let mut inner = MachineInner {
+            replica,
+            last_applied: None,
+            membership: StoredMembership::default(),
+            snapshot,
+            #[cfg(test)]
+            installed: 0,
+        };
+        if let Some((meta, data)) = stored {
+            inner.restore(&meta, &data)?;
         }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, MachineInner<S>> {
@@ -79,6 +93,10 @@ impl<S: StateMachine> Machine<S> {
     pub(crate) fn installed_snapshots(&self) -> u64 {
         self.lock().installed
     }
+}
+
+fn lock_slot(slot: &SnapshotSlot) -> MutexGuard<'_, Option<(MetaOf, Vec<u8>)>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<S> MachineInner<S>
@@ -128,7 +146,7 @@ where
             last_log_id: self.last_applied,
             last_membership: self.membership.clone(),
         };
-        self.current_snapshot = Some((meta.clone(), data.clone()));
+        *lock_slot(&self.snapshot) = Some((meta.clone(), data.clone()));
         Ok(Snapshot {
             meta,
             snapshot: data,
@@ -136,7 +154,18 @@ where
     }
 
     fn install(&mut self, meta: &MetaOf, data: Vec<u8>) -> Result<(), io::Error> {
-        let envelope = SnapshotEnvelope::decode(&data).map_err(invalid_data)?;
+        self.restore(meta, &data)?;
+        *lock_slot(&self.snapshot) = Some((meta.clone(), data));
+        #[cfg(test)]
+        {
+            self.installed += 1;
+        }
+        Ok(())
+    }
+
+    /// Replaces the state with the snapshot `data`, checked against `meta`.
+    fn restore(&mut self, meta: &MetaOf, data: &[u8]) -> Result<(), io::Error> {
+        let envelope = SnapshotEnvelope::decode(data).map_err(invalid_data)?;
         let (epoch, index) = meta
             .last_log_id
             .map_or((Epoch::default(), 0), |id| (epoch_of(&id), id.index));
@@ -148,11 +177,6 @@ where
         self.replica.restore(&envelope).map_err(invalid_data)?;
         self.last_applied = meta.last_log_id;
         self.membership = meta.last_membership.clone();
-        self.current_snapshot = Some((meta.clone(), data));
-        #[cfg(test)]
-        {
-            self.installed += 1;
-        }
         Ok(())
     }
 }
@@ -192,11 +216,9 @@ impl<S: StateMachine> RaftStateMachine<TypeConfig> for Machine<S> {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf>, io::Error> {
-        Ok(self
-            .lock()
-            .current_snapshot
-            .clone()
-            .map(|(meta, snapshot)| Snapshot { meta, snapshot }))
+        let inner = self.lock();
+        let stored = lock_slot(&inner.snapshot).clone();
+        Ok(stored.map(|(meta, snapshot)| Snapshot { meta, snapshot }))
     }
 }
 

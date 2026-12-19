@@ -105,6 +105,17 @@ dependencies = [
  "czuk-log-conformance",
  "futures-util",
  "openraft",
+ "openraft-rt-tokio",
+ "tokio",
+]
+
+[[package]]
+name = "czuk-log-sim"
+version = "0.0.0"
+dependencies = [
+ "czuk-log",
+ "czuk-log-conformance",
+ "czuk-log-raft",
  "tokio",
 ]
 

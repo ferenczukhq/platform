@@ -11,13 +11,15 @@ Early development. The repository holds the design of the first platform
 function, the contract that products use to embed it, an in-memory reference
 implementation of that contract, and a replicated implementation on openraft
 whose replicas run in a single process, with in-memory storage and an
-in-process network.
+in-process network, and a deterministic simulation that checks the
+guarantees of that implementation under injected faults.
 
 | Crate | Description | Status |
 |---|---|---|
 | [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product: the contract, the storage format and the in-memory reference implementation | Contract defined; in-memory reference implementation |
 | [`czuk-log-raft`](crates/czuk-log-raft) | Implementation of the `czuk-log` contract on openraft | Replication between members of one process; no network transport or durable storage yet |
 | [`czuk-log-conformance`](crates/czuk-log-conformance) | Conformance test suite for implementations of the `czuk-log` contract | Version 0: behaviour without faults, through one member |
+| [`czuk-log-sim`](crates/czuk-log-sim) | Deterministic simulation of `czuk-log-raft` clusters under injected faults | Crashes, partitions, lost and delayed messages and clock skew in one process; reproducible from a seed |
 
 ## Documentation
 
@@ -32,7 +34,11 @@ Requires Rust 1.88 or later.
 cargo build
 cargo test
 cargo run --example kv
+cargo run --release -p czuk-log-sim -- --seed 42 --steps 1000
 ```
+
+The simulation prints a summary and exits with an error if a guarantee is
+broken; `--trace` prints every event, and the same seed gives the same run.
 
 Continuous integration checks formatting, Clippy lints, tests, documentation,
 the minimum supported Rust version and, with

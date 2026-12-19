@@ -211,7 +211,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 ## 12. Testing
 
 - **Conformance suite.** Tests written against the contract, not against openraft. Any implementation of `czuk-log` must pass them (ADR-0009). They check G1 to G6 under injected faults: network partitions and delays, crashes and restarts, disk corruption, membership changes, mixed-version clusters and migration by replay.
-- **Deterministic simulation.** openraft ships a deterministic simulated runtime, which allows reproducible fault scenarios.
+- **Deterministic simulation.** The `czuk-log-sim` crate runs a `czuk-log-raft` cluster on a single-threaded tokio runtime with paused time. Simulated clients open sessions, propose commands, retry them after an unknown outcome and read, while the simulation crashes and restarts members, isolates them, loses and delays messages, lets time pass and gives each member a clock that is off by up to a second. Every choice follows from one `u64` seed. At the end the simulation heals the cluster and checks that every member applied the same history (G2), that no command was applied twice (G3), that every acknowledged command was applied at the position acknowledged (G1, G3), that every read returned a prefix of the log holding every command acknowledged before it (G4), and that consensus time never decreases. The same seed gives the same run, event for event: elections follow from per-member election timeouts drawn from the seed, network faults from the seed, and openraft runs on tokio with a watch channel that wakes waiting tasks in a fixed order (tokio's own channel wakes them in a random order). Disk corruption stops the member that reads it, by design, so it is covered by targeted tests instead.
 
 ## 13. Failure modes
 
@@ -221,6 +221,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 | Minority of replicas lost | The cluster keeps committing. |
 | Majority of replicas lost | The cluster stops accepting commands (it never accepts commands it cannot make durable). |
 | Network partition | Only the side with a quorum makes progress. |
+| Primary cut off from the others | Writes it has not committed return *unknown outcome* and reads are rejected after five seconds; the side with a quorum elects a new primary. |
 | Corrupted entry on one replica | The replica detects it, stops serving and is rebuilt from healthy replicas. |
 | Incompatible peer | The connection is refused. |
 | Product bug in a new version | Not activated until `propose_upgrade`; until then the old rules apply on every replica. |
