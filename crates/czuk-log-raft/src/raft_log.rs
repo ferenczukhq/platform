@@ -1,6 +1,7 @@
 //! [`RaftLog`], the implementation of the `czuk-log` contract on openraft.
 
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -266,6 +267,60 @@ impl<S: StateMachine> RaftLog<S> {
     }
 }
 
+impl<S: StateMachine> RaftLog<S> {
+    /// Refuses a member whose binary cannot apply the state machine version
+    /// in force (ADR-0014).
+    fn check_runs_version_in_force(
+        &self,
+        node: u64,
+        versions: &RangeInclusive<StateMachineVersion>,
+    ) -> Result<(), MembershipError> {
+        let current = self.machine.version();
+        if versions.contains(&current) {
+            Ok(())
+        } else {
+            Err(MembershipError::IncompatibleVersion(format!(
+                "node {node} supports state machine versions {}..={}, but version {current} \
+                 is in force",
+                versions.start(),
+                versions.end()
+            )))
+        }
+    }
+
+    /// Asks every other member, now, whether its binary supports `version`.
+    /// A member that cannot be asked counts as one that does not.
+    async fn check_every_member_supports(
+        &self,
+        version: StateMachineVersion,
+    ) -> Result<(), ProposeError> {
+        for (node, _) in self.status().members {
+            let node = node.get();
+            if node == self.node {
+                continue;
+            }
+            let versions = self
+                .transport
+                .supported_versions(self.node, node)
+                .await
+                .map_err(|undelivered| {
+                    ProposeError::Rejected(format!(
+                        "cannot confirm that node {node} supports state machine version \
+                         {version}: {undelivered}"
+                    ))
+                })?;
+            if !versions.contains(&version) {
+                return Err(ProposeError::Rejected(format!(
+                    "node {node} supports state machine versions {}..={}, not {version}",
+                    versions.start(),
+                    versions.end()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<S: StateMachine> Log for RaftLog<S> {
     async fn open_session(&self) -> Result<SessionId, ProposeError> {
         self.write(EntryKind::OpenSession).await?.into_session()
@@ -295,7 +350,7 @@ impl<S: StateMachine> Log for RaftLog<S> {
         // A retry of a change already in force needs no new check.
         if known.as_deref() != Some(address.as_str()) {
             match self.transport.probe(self.node, node, address.clone()).await {
-                Ok(()) => {}
+                Ok(versions) => self.check_runs_version_in_force(node, &versions)?,
                 Err(Undelivered::Incompatible(detail)) => {
                     return Err(MembershipError::IncompatibleVersion(detail));
                 }
@@ -311,7 +366,21 @@ impl<S: StateMachine> Log for RaftLog<S> {
     }
 
     async fn promote(&self, node: NodeId) -> Result<(), MembershipError> {
-        self.change(MembershipChange::Promote(node.get())).await
+        let node = node.get();
+        if node != self.node {
+            match self.transport.supported_versions(self.node, node).await {
+                Ok(versions) => self.check_runs_version_in_force(node, &versions)?,
+                Err(Undelivered::Incompatible(detail)) => {
+                    return Err(MembershipError::IncompatibleVersion(detail));
+                }
+                Err(unreachable) => {
+                    return Err(MembershipError::Rejected(format!(
+                        "cannot reach node {node}: {unreachable}"
+                    )));
+                }
+            }
+        }
+        self.change(MembershipChange::Promote(node)).await
     }
 
     async fn remove(&self, node: NodeId) -> Result<(), MembershipError> {
@@ -327,6 +396,16 @@ impl<S: StateMachine> Log for RaftLog<S> {
         &self,
         version: StateMachineVersion,
     ) -> Result<Position, ProposeError> {
+        let node = self.node;
+        self.machine
+            .check_upgrade(version)
+            .map_err(|error| match error {
+                ProposeError::Rejected(reason) => {
+                    ProposeError::Rejected(format!("node {node}: {reason}"))
+                }
+                other => other,
+            })?;
+        self.check_every_member_supports(version).await?;
         self.write(EntryKind::Upgrade(version))
             .await?
             .into_upgrade()

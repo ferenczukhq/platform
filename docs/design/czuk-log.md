@@ -106,6 +106,10 @@ trait StateMachine {
 
     /// Rebuilds the state from a snapshot.
     fn restore(&mut self, snapshot: &[u8]);
+
+    /// State machine versions whose rules this binary can apply.
+    /// Defaults to version 1 only.
+    fn supported_versions(&self) -> RangeInclusive<StateMachineVersion>;
 }
 
 struct ApplyContext {
@@ -125,7 +129,7 @@ struct ApplyContext {
 | `promote(node)` | Turns a follower into a voter, once it has caught up with the log. |
 | `remove(node)` | Removes a member; a primary removing itself hands its role over first. |
 | `transfer_primary(node)` | Moves the primary role, for maintenance and rolling upgrades. |
-| `propose_upgrade(version)` | Records in the log the position at which every replica switches to a new state machine version. |
+| `propose_upgrade(version)` | Records in the log the position at which every replica switches to a new state machine version, once every member's binary supports it. |
 | `status()` | Role, epoch, committed position, applied position, members and health, for monitoring. |
 
 Membership changes can be sent to any member, and a change already in force succeeds again without change, so a retry after *unknown outcome* is safe (ADR-0013).
@@ -204,8 +208,10 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 **Upgrading a product (frequent).** During a rolling upgrade, replicas running the old and the new binary coexist. If the new binary applied a command differently, replicas would silently diverge. To prevent that:
 
 1. the new binary can apply both the old and the new rules;
-2. after all replicas run the new binary, an operator calls `propose_upgrade(N)`;
+2. after all replicas run the new binary, an operator calls `propose_upgrade(N)`. The member asked checks that N is newer than the version in force, that its own binary supports N, and asks every other member which versions its binary supports; if one does not support N, or cannot be asked, the upgrade is rejected with `Rejected`, naming the member (ADR-0014);
 3. the upgrade command is committed at position P; every replica applies version N−1 before P and version N from P onwards.
+
+Each binary declares the versions it supports with `StateMachine::supported_versions`. Members check them at three more points: a member that does not support the version in force cannot join (`IncompatibleVersion`); a replica asked to apply an upgrade to a version its binary does not support stops rather than apply later entries with the wrong rules; and a replica refuses a snapshot written under a version it does not support.
 
 **Upgrading openraft (occasional).** The `czuk-log` storage format and transport messages are versioned independently of openraft, so library upgrades that change internal formats are absorbed by the facade.
 
@@ -229,6 +235,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 | Incompatible peer | The connection is refused; a member that would be incompatible is refused before it joins. |
 | Change of members during failures | A change either takes effect or not; its outcome may be unknown, and repeating it is safe. A follower that cannot catch up is not promoted. |
 | Product bug in a new version | Not activated until `propose_upgrade`; until then the old rules apply on every replica. |
+| A member runs a binary that does not support the new version | `propose_upgrade` is rejected, naming the member; if the member comes back later on an older binary, it stops rather than diverge. |
 
 ## 14. Open questions
 
@@ -240,7 +247,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 6. Snapshot frequency and log compaction policy.
 7. Metrics and traces exposed by `status()` and by the facade.
 8. Request numbers out of sequence (neither the next request of the session nor the last one): the in-memory reference implementation rejects them with `Rejected`. Decide whether the contract requires that, and whether results of earlier requests must be kept.
-9. `propose_upgrade` with a version that is not newer than the one in force: the in-memory reference implementation rejects it with `Rejected`. Decide whether the contract requires that.
+9. Resolved: `propose_upgrade` with a version that is not newer than the one in force, or that some member's binary does not support, is rejected with `Rejected` (section 11, ADR-0014).
 
 ## 15. References
 

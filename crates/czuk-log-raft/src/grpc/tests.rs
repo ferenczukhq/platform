@@ -13,6 +13,10 @@ use crate::transport::Undelivered;
 
 const CLUSTER: &str = "test";
 
+fn versions() -> crate::transport::Versions {
+    czuk_log::StateMachineVersion::new(1)..=czuk_log::StateMachineVersion::new(1)
+}
+
 #[derive(Default)]
 struct Nothing;
 
@@ -83,7 +87,7 @@ fn a_member_of_the_cluster_completes_the_handshake() {
     runtime().block_on(async {
         let authority = Authority::new();
         let (node, address) = member(&authority).await;
-        let peers = Peers::new(2, CLUSTER.into(), authority.sign("node-2.test"));
+        let peers = Peers::new(2, CLUSTER.into(), authority.sign("node-2.test"), versions());
         assert!(peers.connect(1, &address).await.is_ok());
         node.shutdown().await.unwrap();
     });
@@ -95,7 +99,7 @@ fn a_certificate_from_another_authority_is_refused() {
         let authority = Authority::new();
         let (node, address) = member(&authority).await;
         let stranger = Authority::new();
-        let peers = Peers::new(2, CLUSTER.into(), stranger.sign("node-2.test"));
+        let peers = Peers::new(2, CLUSTER.into(), stranger.sign("node-2.test"), versions());
         assert!(matches!(
             peers.connect(1, &address).await,
             Err(Undelivered::Refused(_))
@@ -109,7 +113,12 @@ fn a_member_of_another_cluster_is_refused() {
     runtime().block_on(async {
         let authority = Authority::new();
         let (node, address) = member(&authority).await;
-        let peers = Peers::new(2, "other".into(), authority.sign("node-2.other"));
+        let peers = Peers::new(
+            2,
+            "other".into(),
+            authority.sign("node-2.other"),
+            versions(),
+        );
         assert!(matches!(
             peers.connect(1, &address).await,
             Err(Undelivered::Refused(_))
@@ -124,7 +133,7 @@ fn a_member_cannot_speak_for_another() {
         let authority = Authority::new();
         let (node, address) = member(&authority).await;
         // A valid certificate of node 2, claiming to be node 3.
-        let peers = Peers::new(3, CLUSTER.into(), authority.sign("node-2.test"));
+        let peers = Peers::new(3, CLUSTER.into(), authority.sign("node-2.test"), versions());
         let mut client = peers.open(1, &address).await.unwrap();
         let status = client
             .read_index(peers.request(proto::ReadIndexRequest {}))
@@ -140,7 +149,7 @@ fn another_protocol_version_is_refused() {
     runtime().block_on(async {
         let authority = Authority::new();
         let (node, address) = member(&authority).await;
-        let peers = Peers::new(2, CLUSTER.into(), authority.sign("node-2.test"));
+        let peers = Peers::new(2, CLUSTER.into(), authority.sign("node-2.test"), versions());
         let mut client = peers.open(1, &address).await.unwrap();
         let mut request = peers.request(proto::ReadIndexRequest {});
         request.metadata_mut().insert(
@@ -158,13 +167,15 @@ fn another_format_version_is_refused_at_the_handshake() {
     runtime().block_on(async {
         let authority = Authority::new();
         let (node, address) = member(&authority).await;
-        let peers = Peers::new(2, CLUSTER.into(), authority.sign("node-2.test"));
+        let peers = Peers::new(2, CLUSTER.into(), authority.sign("node-2.test"), versions());
         let mut client = peers.open(1, &address).await.unwrap();
         let hello = proto::Hello {
             protocol_version: PROTOCOL_VERSION,
             format_version: u32::from(FORMAT_VERSION) + 1,
             cluster: CLUSTER.into(),
             node: 2,
+            min_state_machine_version: 1,
+            max_state_machine_version: 1,
         };
         let status = client.handshake(peers.request(hello)).await.unwrap_err();
         assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");

@@ -28,11 +28,13 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use czuk_log::{
     ApplyContext, Log, MemoryLog, RequestNumber, RestoreError, SessionId, StateMachine,
+    StateMachineVersion,
 };
 
 const PUT: u8 = 1;
@@ -179,6 +181,13 @@ impl StateMachine for Kv {
         }
         self.entries = entries;
         Ok(())
+    }
+
+    /// This binary knows only the rules of version 1. A release that changes
+    /// the rules extends the range, and the cluster switches with
+    /// `propose_upgrade` once every member runs that release.
+    fn supported_versions(&self) -> RangeInclusive<StateMachineVersion> {
+        StateMachineVersion::new(1)..=StateMachineVersion::new(1)
     }
 }
 

@@ -85,7 +85,8 @@ impl<S: StateMachine> Replica for ReplicaService<S> {
     ) -> Result<Response<proto::Hello>, Status> {
         let node = self.authorize(&request)?;
         let hello = request.into_inner();
-        if hello.protocol_version != PROTOCOL_VERSION
+        if hello.min_state_machine_version > hello.max_state_machine_version
+            || hello.protocol_version != PROTOCOL_VERSION
             || hello.format_version != u32::from(FORMAT_VERSION)
             || hello.cluster != self.cluster
             || hello.node != node
@@ -94,11 +95,14 @@ impl<S: StateMachine> Replica for ReplicaService<S> {
                 "incompatible peer: {hello:?}"
             )));
         }
+        let versions = self.endpoint.supported_versions();
         Ok(Response::new(proto::Hello {
             protocol_version: PROTOCOL_VERSION,
             format_version: u32::from(FORMAT_VERSION),
             cluster: self.cluster.clone(),
             node: self.endpoint.node,
+            min_state_machine_version: versions.start().get(),
+            max_state_machine_version: versions.end().get(),
         }))
     }
 

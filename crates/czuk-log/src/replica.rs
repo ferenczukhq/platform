@@ -18,6 +18,7 @@
 //! not need it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::format::{EntryKind, MembershipState, SessionRecord, SnapshotEnvelope};
@@ -243,6 +244,49 @@ impl<S: StateMachine> Replica<S> {
         self.version
     }
 
+    /// State machine versions the product's binary supports.
+    pub fn supported_versions(&self) -> RangeInclusive<StateMachineVersion> {
+        self.state_machine.supported_versions()
+    }
+
+    /// Checks that an upgrade to `version` may be proposed here: newer than
+    /// the version in force and supported by this binary.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposeError::Rejected`] saying why not.
+    pub fn check_upgrade(&self, version: StateMachineVersion) -> Result<(), ProposeError> {
+        if version <= self.version {
+            return Outcome::UpgradeRefused {
+                current: self.version,
+            }
+            .into_upgrade()
+            .map(|_| ());
+        }
+        let supported = self.supported_versions();
+        if !supported.contains(&version) {
+            return Err(ProposeError::Rejected(format!(
+                "this binary supports state machine versions {}..={}, not {version}",
+                supported.start(),
+                supported.end()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether applying `kind` would switch to a version this binary cannot
+    /// apply. A replica must stop rather than apply such an entry.
+    pub fn cannot_apply(&self, kind: &EntryKind) -> Option<StateMachineVersion> {
+        match kind {
+            EntryKind::Upgrade(version)
+                if *version > self.version && !self.supported_versions().contains(version) =>
+            {
+                Some(*version)
+            }
+            _ => None,
+        }
+    }
+
     /// Last consensus time applied.
     pub fn last_time(&self) -> ConsensusTime {
         self.last_time
@@ -266,10 +310,20 @@ impl<S: StateMachine> Replica<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`RestoreError`] if the envelope holds a session twice or the
-    /// product's state machine cannot restore its state. The replica is left
+    /// Returns [`RestoreError`] if the envelope is at a state machine version
+    /// this binary does not support, holds a session twice, or the product's
+    /// state machine cannot restore its state. The replica is left
     /// unchanged only if the session table is refused.
     pub fn restore(&mut self, envelope: &SnapshotEnvelope) -> Result<(), RestoreError> {
+        let supported = self.supported_versions();
+        if !supported.contains(&envelope.state_machine_version) {
+            return Err(RestoreError::new(format!(
+                "snapshot at state machine version {}, this binary supports {}..={}",
+                envelope.state_machine_version,
+                supported.start(),
+                supported.end()
+            )));
+        }
         let sessions = Sessions::restore(self.sessions.policy, &envelope.sessions)?;
         self.state_machine.restore(&envelope.state)?;
         self.sessions = sessions;
@@ -452,6 +506,10 @@ mod tests {
             self.applied = u64::from_be_bytes(bytes);
             Ok(())
         }
+
+        fn supported_versions(&self) -> RangeInclusive<StateMachineVersion> {
+            StateMachineVersion::new(1)..=StateMachineVersion::new(3)
+        }
     }
 
     fn replica() -> Replica<Counter> {
@@ -586,5 +644,47 @@ mod tests {
         };
         let retry = restored.apply(Position::new(4), time(9), &command(session, 1));
         assert_eq!(retry, Outcome::Duplicate(first));
+    }
+
+    #[test]
+    fn upgrades_are_checked_against_the_supported_versions() {
+        let replica = replica();
+        assert!(replica.check_upgrade(StateMachineVersion::new(2)).is_ok());
+        assert!(replica.check_upgrade(StateMachineVersion::new(3)).is_ok());
+        for version in [0, 1, 4] {
+            assert!(matches!(
+                replica.check_upgrade(StateMachineVersion::new(version)),
+                Err(ProposeError::Rejected(_))
+            ));
+        }
+        assert_eq!(
+            replica.cannot_apply(&EntryKind::Upgrade(StateMachineVersion::new(4))),
+            Some(StateMachineVersion::new(4))
+        );
+        // Upgrades to a version not newer are refused at apply time on
+        // every replica alike: they can be applied.
+        assert_eq!(
+            replica.cannot_apply(&EntryKind::Upgrade(StateMachineVersion::new(1))),
+            None
+        );
+        assert_eq!(
+            replica.cannot_apply(&EntryKind::Upgrade(StateMachineVersion::new(3))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_snapshot_at_an_unsupported_version_is_refused() {
+        let mut original = replica();
+        original.apply(
+            Position::new(1),
+            time(1),
+            &EntryKind::Upgrade(StateMachineVersion::new(3)),
+        );
+        let mut envelope = original.snapshot(Epoch::new(1), MembershipState::default());
+        envelope.state_machine_version = StateMachineVersion::new(4);
+        let mut restored = replica();
+        assert!(restored.restore(&envelope).is_err());
+        assert_eq!(restored.version(), INITIAL_VERSION);
     }
 }

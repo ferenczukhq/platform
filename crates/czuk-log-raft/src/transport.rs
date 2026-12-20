@@ -2,11 +2,12 @@
 //! process for tests and simulations, or over gRPC.
 
 use std::future::Future;
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 
 use czuk_log::format::EntryKind;
 use czuk_log::replica::Outcome;
-use czuk_log::{MembershipError, ProposeError, ReadError};
+use czuk_log::{MembershipError, ProposeError, ReadError, StateMachineVersion};
 
 use crate::primary::{Attempt, MembershipChange, ReadIndex};
 
@@ -34,6 +35,9 @@ impl std::fmt::Display for Undelivered {
     }
 }
 
+/// State machine versions a member's binary supports.
+pub(crate) type Versions = RangeInclusive<StateMachineVersion>;
+
 /// The answer to a message, or why none came.
 pub(crate) type Reply<T> = Pin<Box<dyn Future<Output = Result<T, Undelivered>> + Send>>;
 
@@ -60,6 +64,11 @@ pub(crate) trait Transport: Send + Sync + 'static {
     ) -> Reply<Result<(), Attempt<MembershipError>>>;
 
     /// Checks that member `target` can be reached at `address` and speaks
-    /// this cluster's protocol, before it joins.
-    fn probe(&self, source: u64, target: u64, address: String) -> Reply<()>;
+    /// this cluster's protocol, before it joins, and returns the state
+    /// machine versions its binary supports.
+    fn probe(&self, source: u64, target: u64, address: String) -> Reply<Versions>;
+
+    /// Asks member `target`, now, which state machine versions its binary
+    /// supports.
+    fn supported_versions(&self, source: u64, target: u64) -> Reply<Versions>;
 }

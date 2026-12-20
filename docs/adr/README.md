@@ -15,5 +15,6 @@
 | [0011](0011-replicated-decisions-at-apply-time.md) | Replicated decisions are made at apply time | Accepted |
 | [0012](0012-forwarding-and-follower-reads.md) | Forwarding to the primary and reads on any member | Accepted |
 | [0013](0013-membership-changes.md) | Membership changes | Accepted |
+| [0014](0014-coordinated-state-machine-upgrades.md) | Coordinated state machine upgrades | Accepted |
 
 Designs: [czuk-log](../design/czuk-log.md).

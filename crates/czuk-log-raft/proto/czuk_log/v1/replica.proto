@@ -29,6 +29,9 @@ message Hello {
   uint32 format_version = 2;
   string cluster = 3;
   uint64 node = 4;
+  // State machine versions the member's binary supports, inclusive.
+  uint32 min_state_machine_version = 5;
+  uint32 max_state_machine_version = 6;
 }
 
 // An openraft log id: epoch (term) and position (index).

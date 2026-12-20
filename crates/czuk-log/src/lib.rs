@@ -31,7 +31,8 @@
 //! - **G5, storage integrity.** Corruption of a log entry or snapshot is
 //!   detected; corrupted data is never applied or served.
 //! - **G6, deterministic upgrades.** All replicas switch state machine versions
-//!   at the same log position.
+//!   at the same log position, and only to a version every member's binary
+//!   supports ([`StateMachine::supported_versions`]).
 //!
 //! # Design
 //!

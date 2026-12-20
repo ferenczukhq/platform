@@ -1,5 +1,7 @@
 //! The state machine that each product implements.
 
+use std::ops::RangeInclusive;
+
 use crate::{ConsensusTime, Position, RestoreError, StateMachineVersion};
 
 /// Information that `czuk-log` passes to [`StateMachine::apply`] together with
@@ -143,4 +145,17 @@ pub trait StateMachine: Send + 'static {
     ///
     /// Returns [`RestoreError`] if the snapshot cannot be decoded.
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), RestoreError>;
+
+    /// State machine versions this binary can apply commands with.
+    ///
+    /// A log never switches to a version outside this range: it refuses
+    /// [`Log::propose_upgrade`](crate::Log::propose_upgrade) to such a
+    /// version, a replicated log refuses it unless every member supports
+    /// it, and a replica that would have to apply it stops instead.
+    ///
+    /// The default supports only version 1. A binary that adds new rules
+    /// keeps the old ones and returns, for example, `1..=2`.
+    fn supported_versions(&self) -> RangeInclusive<StateMachineVersion> {
+        StateMachineVersion::new(1)..=StateMachineVersion::new(1)
+    }
 }

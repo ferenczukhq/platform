@@ -38,8 +38,9 @@ When a member opens a connection to another, before any other call, it sends `Ha
 | `format_version` | storage format version, `1` |
 | `cluster` | cluster name |
 | `node` | id of the calling member |
+| `min_state_machine_version`, `max_state_machine_version` | state machine versions the member's binary supports, inclusive (ADR-0014) |
 
-The server checks every field against its own (and `node` against the metadata) and answers with its own `Hello`, or `FAILED_PRECONDITION`. The client checks the answer too, including that it comes from the member it meant to reach. If either side finds a difference, the connection is not used: the peer is treated as unreachable, and no consensus message is exchanged with it. When in doubt, stopping is safer than diverging.
+The server checks every field against its own (and `node` against the metadata), except the state machine versions, which only need `min` ≤ `max`, and answers with its own `Hello`, or `FAILED_PRECONDITION`. The client checks the answer too, including that it comes from the member it meant to reach. If either side finds a difference, the connection is not used: the peer is treated as unreachable, and no consensus message is exchanged with it. When in doubt, stopping is safer than diverging.
 
 A connection is dropped after any failed call; the next call opens a new one and shakes hands again.
 
@@ -69,7 +70,9 @@ A log id is an epoch (openraft's term) and a position (openraft's index). A vote
 
 A member that cannot connect at all (refused connection, TLS failure, failed handshake) treats the call as not delivered.
 
-Before a new member joins, the member asked to add it opens a connection to it and completes the handshake; a failed handshake refuses the change with `IncompatibleVersion` (ADR-0013).
+Before a new member joins, the member asked to add it opens a connection to it and completes the handshake; a failed handshake, or a member whose binary does not support the state machine version in force, refuses the change with `IncompatibleVersion` (ADR-0013, ADR-0014).
+
+Before an upgrade is written, the member asked opens a new connection to every other member and completes the handshake, to learn which state machine versions the binary each one runs now supports (ADR-0014).
 
 ## Timeouts
 

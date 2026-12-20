@@ -35,6 +35,7 @@
 //! it applied.
 
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -145,15 +146,36 @@ impl Applied {
 /// - [`query`](StateMachine::query) ignores its input and answers with the
 ///   full history; decode it with [`Probe::decode_history`].
 /// - [`snapshot`](StateMachine::snapshot) holds the full history.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// - [`supported_versions`](StateMachine::supported_versions) is `1..=3`
+///   unless set with [`Probe::with_versions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     history: Vec<Applied>,
+    versions: RangeInclusive<StateMachineVersion>,
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            history: Vec::new(),
+            versions: StateMachineVersion::new(1)..=StateMachineVersion::new(3),
+        }
+    }
 }
 
 impl Probe {
     /// Creates a probe with an empty history.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a probe that supports state machine versions `versions`, as
+    /// the binary of one release would.
+    pub fn with_versions(versions: RangeInclusive<StateMachineVersion>) -> Self {
+        Self {
+            history: Vec::new(),
+            versions,
+        }
     }
 
     /// Decodes the answer to a query, or a response, into records.
@@ -198,6 +220,10 @@ impl StateMachine for Probe {
         self.history = Applied::decode_all(snapshot)
             .ok_or_else(|| RestoreError::new("malformed probe history"))?;
         Ok(())
+    }
+
+    fn supported_versions(&self) -> RangeInclusive<StateMachineVersion> {
+        self.versions.clone()
     }
 }
 
@@ -406,6 +432,42 @@ pub async fn upgrade_takes_effect_after_its_position<L: Log>(
     assert_eq!(log.status().state_machine_version, next);
 }
 
+/// An upgrade to a version that is not newer than the one in force is
+/// rejected, and nothing changes (G6).
+pub async fn upgrade_to_a_version_not_newer_is_rejected<L: Log>(
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
+    let current = log.status().state_machine_version;
+    for version in [current, StateMachineVersion::new(current.get() - 1)] {
+        let refused = log.propose_upgrade(version).await;
+        assert!(
+            matches!(refused, Err(ProposeError::Rejected(_))),
+            "upgrade to {version} while {current} is in force: {refused:?}"
+        );
+    }
+    assert_eq!(log.status().state_machine_version, current);
+}
+
+/// An upgrade to a version the binary does not support is rejected, and
+/// nothing changes (G6).
+pub async fn upgrade_beyond_supported_versions_is_rejected<L: Log>(
+    new_log: &impl AsyncFn(Probe, SessionPolicy, TestClock) -> L,
+) {
+    let (log, _clock) = start(new_log, SessionPolicy::default()).await;
+    let current = log.status().state_machine_version;
+    let beyond = StateMachineVersion::new(Probe::new().supported_versions().end().get() + 1);
+    let refused = log.propose_upgrade(beyond).await;
+    assert!(
+        matches!(refused, Err(ProposeError::Rejected(_))),
+        "upgrade to unsupported version {beyond}: {refused:?}"
+    );
+    assert_eq!(log.status().state_machine_version, current);
+    // The log still works.
+    let session = open(&log).await;
+    propose(&log, session, 1, b"after").await;
+}
+
 /// An idle session expires once more than the idle timeout has passed since
 /// its last activity, in consensus time.
 pub async fn idle_session_expires<L: Log>(
@@ -502,6 +564,8 @@ macro_rules! conformance_suite {
             acknowledged_command_is_visible,
             consensus_time_never_decreases,
             upgrade_takes_effect_after_its_position,
+            upgrade_to_a_version_not_newer_is_rejected,
+            upgrade_beyond_supported_versions_is_rejected,
             idle_session_expires,
             new_requests_renew_a_session,
             least_recently_active_session_is_evicted,

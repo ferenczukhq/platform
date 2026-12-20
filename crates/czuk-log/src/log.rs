@@ -125,12 +125,16 @@ pub trait Log: Send + Sync {
     /// Records in the log the position from which every replica applies
     /// commands with state machine version `version` (guarantee G6).
     ///
-    /// Call it only after every replica runs a binary that supports
-    /// `version`. Returns the position of the upgrade.
+    /// Call it once every replica runs a binary whose
+    /// [`StateMachine::supported_versions`](crate::StateMachine::supported_versions)
+    /// includes `version`. Returns the position of the upgrade.
     ///
     /// # Errors
     ///
-    /// See [`ProposeError`].
+    /// [`ProposeError::Rejected`] if `version` is not newer than the version
+    /// in force, or if this member, or (for a replicated log) any member of
+    /// the cluster, does not support it or cannot confirm that it does.
+    /// Otherwise see [`ProposeError`].
     fn propose_upgrade(
         &self,
         version: StateMachineVersion,

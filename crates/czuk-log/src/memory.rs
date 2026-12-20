@@ -240,10 +240,7 @@ impl<S: StateMachine> MemoryLog<S> {
         let mut inner = self
             .lock()
             .ok_or_else(|| ProposeError::Rejected(STOPPED.into()))?;
-        let current = inner.replica.version();
-        if version <= current {
-            return Outcome::UpgradeRefused { current }.into_upgrade();
-        }
+        inner.replica.check_upgrade(version)?;
         let now = self.now(&inner);
         inner
             .write(EntryKind::Upgrade(version), now)?
@@ -416,6 +413,10 @@ mod tests {
             self.applied = u64::from_be_bytes(bytes);
             Ok(())
         }
+
+        fn supported_versions(&self) -> std::ops::RangeInclusive<StateMachineVersion> {
+            StateMachineVersion::new(1)..=StateMachineVersion::new(3)
+        }
     }
 
     /// The apply context that `Recorder` encoded in a response.
@@ -550,6 +551,40 @@ mod tests {
             log.status().state_machine_version,
             StateMachineVersion::new(2)
         );
+    }
+
+    #[test]
+    fn upgrade_beyond_the_supported_versions_is_rejected() {
+        let log = MemoryLog::new(Recorder::default());
+        let error = block_on(log.propose_upgrade(StateMachineVersion::new(4)));
+        assert!(matches!(error, Err(ProposeError::Rejected(_))), "{error:?}");
+        assert_eq!(log.status().committed, Position::new(0));
+        assert_eq!(
+            log.status().state_machine_version,
+            StateMachineVersion::new(1)
+        );
+    }
+
+    #[test]
+    fn a_state_machine_supports_only_version_1_by_default() {
+        struct Plain;
+        impl StateMachine for Plain {
+            fn apply(&mut self, _: &ApplyContext, _: &[u8]) -> Vec<u8> {
+                Vec::new()
+            }
+            fn query(&self, _: &[u8]) -> Vec<u8> {
+                Vec::new()
+            }
+            fn snapshot(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn restore(&mut self, _: &[u8]) -> Result<(), RestoreError> {
+                Ok(())
+            }
+        }
+        let log = MemoryLog::new(Plain);
+        let error = block_on(log.propose_upgrade(StateMachineVersion::new(2)));
+        assert!(matches!(error, Err(ProposeError::Rejected(_))), "{error:?}");
     }
 
     #[test]

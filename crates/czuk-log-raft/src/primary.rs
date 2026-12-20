@@ -7,8 +7,11 @@ use std::time::Duration;
 use czuk_log::format::EntryKind;
 use czuk_log::replica::Outcome;
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
-use czuk_log::{ConsensusTime, MembershipError, ProposeError, ReadError, StateMachine};
+use czuk_log::{
+    ConsensusTime, MembershipError, ProposeError, ReadError, StateMachine, StateMachineVersion,
+};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
 use openraft::raft::ReadPolicy;
@@ -64,6 +67,7 @@ pub(crate) struct Endpoint<S: StateMachine> {
     pub(crate) node: u64,
     pub(crate) raft: Raft<TypeConfig, Machine<S>>,
     clock: Clock,
+    machine: Machine<S>,
 }
 
 impl<S: StateMachine> Clone for Endpoint<S> {
@@ -72,13 +76,29 @@ impl<S: StateMachine> Clone for Endpoint<S> {
             node: self.node,
             raft: self.raft.clone(),
             clock: Arc::clone(&self.clock),
+            machine: self.machine.clone(),
         }
     }
 }
 
 impl<S: StateMachine> Endpoint<S> {
-    pub(crate) fn new(node: u64, raft: Raft<TypeConfig, Machine<S>>, clock: Clock) -> Self {
-        Self { node, raft, clock }
+    pub(crate) fn new(
+        node: u64,
+        raft: Raft<TypeConfig, Machine<S>>,
+        clock: Clock,
+        machine: Machine<S>,
+    ) -> Self {
+        Self {
+            node,
+            raft,
+            clock,
+            machine,
+        }
+    }
+
+    /// State machine versions this member's binary supports.
+    pub(crate) fn supported_versions(&self) -> RangeInclusive<StateMachineVersion> {
+        self.machine.supported_versions()
     }
 
     /// Appends `kind`, stamped with this member's clock, and waits until it

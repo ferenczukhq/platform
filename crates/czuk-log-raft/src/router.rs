@@ -25,7 +25,7 @@ use czuk_log::{MembershipError, ProposeError, ReadError};
 
 use crate::primary::{Attempt, Endpoint, MembershipChange, ReadIndex};
 use crate::rng::SplitMix64;
-use crate::transport::{Reply, Transport, Undelivered};
+use crate::transport::{Reply, Transport, Undelivered, Versions};
 
 type Vote = <TypeConfig as openraft::RaftTypeConfig>::Vote;
 type RaftOf<S> = Raft<TypeConfig, Machine<S>>;
@@ -219,9 +219,19 @@ impl<S: StateMachine> Transport for Router<S> {
 
     /// In process, a member can be reached once it runs; its address is
     /// not used.
-    fn probe(&self, source: u64, target: u64, _address: String) -> Reply<()> {
+    fn probe(&self, source: u64, target: u64, _address: String) -> Reply<Versions> {
+        self.supported_versions(source, target)
+    }
+
+    fn supported_versions(&self, source: u64, target: u64) -> Reply<Versions> {
         let router = self.clone();
-        Box::pin(async move { router.deliver(source, target, |_| async {}).await })
+        Box::pin(async move {
+            router
+                .deliver(source, target, |member| async move {
+                    member.supported_versions()
+                })
+                .await
+        })
     }
 }
 

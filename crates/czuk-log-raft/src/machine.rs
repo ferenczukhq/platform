@@ -2,6 +2,7 @@
 //! openraft's `RaftStateMachine`.
 
 use std::io;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use czuk_log::format::{EntryKind, MembershipState, SnapshotEnvelope};
@@ -84,6 +85,19 @@ impl<S: StateMachine> Machine<S> {
         self.lock().replica.applied()
     }
 
+    pub(crate) fn supported_versions(&self) -> RangeInclusive<StateMachineVersion> {
+        self.lock().replica.supported_versions()
+    }
+
+    /// Checks, on this member alone, that an upgrade to `version` could be
+    /// proposed.
+    pub(crate) fn check_upgrade(
+        &self,
+        version: StateMachineVersion,
+    ) -> Result<(), czuk_log::ProposeError> {
+        self.lock().replica.check_upgrade(version)
+    }
+
     pub(crate) fn version(&self) -> StateMachineVersion {
         self.lock().replica.version()
     }
@@ -103,10 +117,21 @@ impl<S> MachineInner<S>
 where
     S: StateMachine,
 {
-    fn apply(&mut self, entry: &crate::config::Entry) -> Outcome {
+    fn apply(&mut self, entry: &crate::config::Entry) -> Result<Outcome, io::Error> {
         let position = Position::new(entry.log_id.index);
         let outcome = match &entry.payload {
             Payload::Normal(proposal) => {
+                // Last defense (ADR-0014): this binary cannot apply the
+                // rules of that version, so stop rather than diverge.
+                if let Some(version) = self.replica.cannot_apply(&proposal.kind) {
+                    let supported = self.replica.supported_versions();
+                    return Err(io::Error::other(format!(
+                        "refusing to switch to state machine version {version} at position \
+                         {position}: this binary supports {}..={}",
+                        supported.start(),
+                        supported.end()
+                    )));
+                }
                 self.replica
                     .apply(position, proposal.consensus_time, &proposal.kind)
             }
@@ -122,7 +147,7 @@ where
             }
         };
         self.last_applied = Some(entry.log_id);
-        outcome
+        Ok(outcome)
     }
 
     fn membership_state(&self) -> MembershipState {
@@ -195,7 +220,7 @@ impl<S: StateMachine> RaftStateMachine<TypeConfig> for Machine<S> {
         Strm: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            let outcome = self.lock().apply(&entry);
+            let outcome = self.lock().apply(&entry)?;
             if let Some(responder) = responder {
                 responder.send(outcome);
             }

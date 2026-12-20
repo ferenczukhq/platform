@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use czuk_log::format::{EntryKind, FORMAT_VERSION};
 use czuk_log::replica::Outcome;
-use czuk_log::{MembershipError, ProposeError, ReadError};
+use czuk_log::{MembershipError, ProposeError, ReadError, StateMachineVersion};
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory};
 use openraft::raft::{
@@ -31,7 +31,7 @@ use crate::config::{Snapshot, TypeConfig};
 use crate::primary::{Attempt, MembershipChange, ReadIndex};
 use crate::proto;
 use crate::proto::replica_client::ReplicaClient;
-use crate::transport::{Reply, Transport, Undelivered};
+use crate::transport::{Reply, Transport, Undelivered, Versions};
 
 type Vote = <TypeConfig as openraft::RaftTypeConfig>::Vote;
 
@@ -51,16 +51,19 @@ pub(crate) struct Peers {
     node: u64,
     cluster: String,
     tls: TlsConfig,
+    /// State machine versions this member's binary supports.
+    versions: Versions,
     addresses: Mutex<Option<AddressBook>>,
     connections: Mutex<BTreeMap<u64, (String, ReplicaClient<Channel>)>>,
 }
 
 impl Peers {
-    pub(crate) fn new(node: u64, cluster: String, tls: TlsConfig) -> Arc<Self> {
+    pub(crate) fn new(node: u64, cluster: String, tls: TlsConfig, versions: Versions) -> Arc<Self> {
         Arc::new(Self {
             node,
             cluster,
             tls,
+            versions,
             addresses: Mutex::new(None),
             connections: Mutex::new(BTreeMap::new()),
         })
@@ -103,6 +106,19 @@ impl Peers {
         if let Some(client) = known {
             return Ok(client);
         }
+        let (client, _) = self.shake_hands(target, address).await?;
+        lock(&self.connections).insert(target, (address.to_string(), client.clone()));
+        Ok(client)
+    }
+
+    /// Opens a new connection to `target` at `address` and completes the
+    /// handshake. Returns the connection and what `target` said about
+    /// itself.
+    pub(crate) async fn shake_hands(
+        &self,
+        target: u64,
+        address: &str,
+    ) -> Result<(ReplicaClient<Channel>, proto::Hello), Undelivered> {
         let incompatible = |reason: String| {
             Undelivered::Incompatible(format!("node {target} at {address}: {reason}"))
         };
@@ -112,6 +128,8 @@ impl Peers {
             format_version: u32::from(FORMAT_VERSION),
             cluster: self.cluster.clone(),
             node: self.node,
+            min_state_machine_version: self.versions.start().get(),
+            max_state_machine_version: self.versions.end().get(),
         };
         let answer = client
             .handshake(self.request(hello))
@@ -128,11 +146,11 @@ impl Peers {
             || answer.format_version != u32::from(FORMAT_VERSION)
             || answer.cluster != self.cluster
             || answer.node != target
+            || answer.min_state_machine_version > answer.max_state_machine_version
         {
             return Err(incompatible(format!("incompatible peer: {answer:?}")));
         }
-        lock(&self.connections).insert(target, (address.to_string(), client.clone()));
-        Ok(client)
+        Ok((client, answer))
     }
 
     /// A TLS connection to `target` at `address`, before the handshake.
@@ -175,6 +193,11 @@ impl Peers {
             undelivered(target, &status)
         })
     }
+}
+
+fn versions_of(hello: &proto::Hello) -> Versions {
+    StateMachineVersion::new(hello.min_state_machine_version)
+        ..=StateMachineVersion::new(hello.max_state_machine_version)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -263,9 +286,25 @@ impl Transport for Arc<Peers> {
         })
     }
 
-    fn probe(&self, _source: u64, target: u64, address: String) -> Reply<()> {
+    fn probe(&self, _source: u64, target: u64, address: String) -> Reply<Versions> {
         let peers = Arc::clone(self);
-        Box::pin(async move { peers.connect(target, &address).await.map(|_| ()) })
+        Box::pin(async move {
+            let (_, hello) = peers.shake_hands(target, &address).await?;
+            Ok(versions_of(&hello))
+        })
+    }
+
+    /// Shakes hands again, on a new connection, so that a member restarted
+    /// with another binary answers for the binary it runs now.
+    fn supported_versions(&self, _source: u64, target: u64) -> Reply<Versions> {
+        let peers = Arc::clone(self);
+        Box::pin(async move {
+            let address = peers
+                .address(target)
+                .ok_or_else(|| Undelivered::Refused(format!("no address for node {target}")))?;
+            let (_, hello) = peers.shake_hands(target, &address).await?;
+            Ok(versions_of(&hello))
+        })
     }
 }
 

@@ -6,7 +6,10 @@ mod grpc_support;
 
 use std::time::Duration;
 
-use czuk_log::{Log, NodeId, Position, RequestNumber, SessionPolicy};
+use czuk_log::{
+    Log, MembershipError, NodeId, Position, ProposeError, RequestNumber, SessionPolicy,
+    StateMachineVersion,
+};
 use czuk_log_conformance::Probe;
 use czuk_log_raft::RaftLog;
 use czuk_log_raft::grpc::GrpcNode;
@@ -222,5 +225,67 @@ fn members_join_take_over_and_leave_over_the_network() {
         for node in nodes {
             node.shutdown().await.unwrap();
         }
+    });
+}
+
+#[test]
+fn an_upgrade_waits_until_every_member_runs_a_binary_that_supports_it() {
+    runtime().block_on(async {
+        let authority = Authority::new();
+        let up_to = |last: u32| {
+            Probe::with_versions(StateMachineVersion::new(1)..=StateMachineVersion::new(last))
+        };
+        let start = |node: u64, probe: Probe| {
+            GrpcNode::builder(NodeId::new(node), probe)
+                .cluster(CLUSTER)
+                .listener(grpc_support::listener())
+                .tls(authority.member(CLUSTER, node))
+                .start()
+        };
+        // Node 3 runs the old binary, which supports only version 1.
+        let mut nodes = Vec::new();
+        for node in 1..=3 {
+            let last = if node == 3 { 1 } else { 2 };
+            nodes.push(start(node, up_to(last)).await.unwrap());
+        }
+        let members: Vec<(NodeId, String)> = nodes
+            .iter()
+            .map(|node| (node.log().node(), node.local_addr().to_string()))
+            .collect();
+        nodes[0].initialize(members).await.unwrap();
+        let leader = primary(&nodes).await;
+        let version = StateMachineVersion::new(2);
+        match leader.propose_upgrade(version).await {
+            Err(ProposeError::Rejected(reason)) => {
+                assert!(reason.contains("node 3"), "{reason}");
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+
+        // Node 3 is replaced by node 5 on the new binary; then the upgrade
+        // goes through and every member switches at the same position.
+        let new = start(5, up_to(2)).await.unwrap();
+        leader
+            .add_follower(NodeId::new(5), new.local_addr().to_string())
+            .await
+            .unwrap();
+        leader.promote(NodeId::new(5)).await.unwrap();
+        leader.remove(NodeId::new(3)).await.unwrap();
+        let switch = leader.propose_upgrade(version).await.unwrap();
+        for log in [nodes[0].log(), nodes[1].log(), new.log()] {
+            assert!(log.wait_applied(switch, WAIT).await);
+            assert_eq!(log.status().state_machine_version, version);
+        }
+
+        // A member on the old binary can no longer join.
+        let old = start(4, up_to(1)).await.unwrap();
+        let error = leader
+            .add_follower(NodeId::new(4), old.local_addr().to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MembershipError::IncompatibleVersion(_)),
+            "{error}"
+        );
     });
 }

@@ -17,7 +17,9 @@
 //! injects faults for tests and simulations. Every member serves every
 //! request: members forward writes to the primary and serve linearizable
 //! reads themselves (ADR-0012). Members join, are promoted, leave and hand
-//! over the primary role while the cluster serves (ADR-0013). Storage is
+//! over the primary role while the cluster serves (ADR-0013). A state machine
+//! upgrade is written only once every member's binary supports the new
+//! version, and a replica that cannot apply it stops (ADR-0014). Storage is
 //! kept in memory, with majority quorums; durable storage is not
 //! implemented yet.
 //!

@@ -148,7 +148,12 @@ impl<S: StateMachine> GrpcNodeBuilder<S> {
         let disk = Disk::default();
         let replica = Replica::new(self.state_machine, self.session_policy);
         let machine = Machine::recover(replica, Arc::clone(&disk.snapshot)).map_err(error)?;
-        let peers = Peers::new(self.node, cluster.clone(), tls);
+        let peers = Peers::new(
+            self.node,
+            cluster.clone(),
+            tls,
+            machine.supported_versions(),
+        );
         let raft = Raft::new(
             self.node,
             config,
@@ -171,7 +176,7 @@ impl<S: StateMachine> GrpcNodeBuilder<S> {
                 .map(|member| member.addr.clone())
         }));
 
-        let endpoint = Endpoint::new(self.node, raft, self.clock);
+        let endpoint = Endpoint::new(self.node, raft, self.clock, machine.clone());
         let service = ReplicaService {
             endpoint: endpoint.clone(),
             cluster,
