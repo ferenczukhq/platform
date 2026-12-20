@@ -1,0 +1,177 @@
+// Version 1 of the protocol between the replicas of a czuk-log cluster.
+// See docs/design/czuk-log-replica-protocol.md.
+syntax = "proto3";
+
+package czuk_log.v1;
+
+// The service every replica serves to the other replicas of its cluster.
+service Replica {
+  // Exchanged once per connection: versions, cluster and node.
+  rpc Handshake(Hello) returns (Hello);
+  // openraft log replication.
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+  // openraft election.
+  rpc Vote(VoteRequest) returns (VoteResponse);
+  // openraft snapshot transfer: metadata first, then the CZLS envelope in chunks.
+  rpc InstallSnapshot(stream SnapshotChunk) returns (SnapshotResponse);
+  // A client write forwarded to the primary.
+  rpc ForwardWrite(ForwardWriteRequest) returns (ForwardWriteResponse);
+  // A read index requested from the primary.
+  rpc ReadIndex(ReadIndexRequest) returns (ReadIndexResponse);
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  uint32 format_version = 2;
+  string cluster = 3;
+  uint64 node = 4;
+}
+
+// An openraft log id: epoch (term) and position (index).
+message LogId {
+  uint64 epoch = 1;
+  uint64 position = 2;
+}
+
+// An openraft vote: the term, the node voted for, and whether a quorum
+// granted it.
+message Vote {
+  uint64 term = 1;
+  uint64 node = 2;
+  bool committed = 3;
+}
+
+message VoteRequest {
+  Vote vote = 1;
+  optional LogId last_log_id = 2;
+  optional Vote leadership_transfer_from = 3;
+}
+
+message VoteResponse {
+  Vote vote = 1;
+  bool vote_granted = 2;
+  optional LogId last_log_id = 3;
+}
+
+message AppendEntriesRequest {
+  Vote vote = 1;
+  optional LogId prev_log_id = 2;
+  // Each entry is one CZLE frame of the czuk-log storage format v1.
+  repeated bytes entries = 3;
+  optional LogId leader_commit = 4;
+}
+
+message AppendEntriesResponse {
+  oneof result {
+    // Accepted; the last log id the follower holds, if any.
+    Accepted accepted = 1;
+    // The follower does not hold prev_log_id.
+    Conflict conflict = 2;
+    // The follower has a higher vote.
+    Vote higher_vote = 3;
+  }
+}
+
+message Accepted {
+  optional LogId last_log_id = 1;
+}
+
+message Conflict {
+  LogId log_id = 1;
+  // Present when the follower sent a hint, possibly empty.
+  optional ConflictHint hint = 2;
+}
+
+message ConflictHint {
+  repeated LogId log_ids = 1;
+}
+
+message NodeSet {
+  repeated uint64 nodes = 1;
+}
+
+message Member {
+  uint64 node = 1;
+  string address = 2;
+}
+
+message Membership {
+  repeated NodeSet configs = 1;
+  repeated Member members = 2;
+}
+
+message SnapshotMeta {
+  Vote vote = 1;
+  optional LogId last_log_id = 2;
+  optional LogId membership_log_id = 3;
+  Membership membership = 4;
+}
+
+message SnapshotChunk {
+  oneof part {
+    // The first message of the stream.
+    SnapshotMeta meta = 1;
+    // A piece of the CZLS envelope; the pieces in order form it.
+    bytes data = 2;
+  }
+}
+
+message SnapshotResponse {
+  Vote vote = 1;
+}
+
+message ForwardWriteRequest {
+  // A CZLE frame whose position, epoch and consensus time are zero: the
+  // primary proposes the consensus time.
+  bytes entry = 1;
+}
+
+message Committed {
+  uint64 position = 1;
+  bytes response = 2;
+}
+
+message Outcome {
+  oneof outcome {
+    // The session id, 16 bytes big-endian.
+    bytes session_opened = 1;
+    Committed applied = 2;
+    Committed duplicate = 3;
+    Empty unknown_session = 4;
+    uint64 out_of_order_expected = 5;
+    uint64 upgraded = 6;
+    uint32 upgrade_refused_current = 7;
+    Empty recorded = 8;
+  }
+}
+
+message Empty {}
+
+message ForwardWriteResponse {
+  oneof result {
+    Outcome outcome = 1;
+    // The receiver is not the primary, or its leadership is not confirmed:
+    // nothing was written.
+    string not_primary = 2;
+    // The write may have been committed.
+    Empty unknown_outcome = 3;
+    // The write was refused: nothing was written.
+    string rejected = 4;
+  }
+}
+
+message ReadIndexRequest {}
+
+message ReadIndexResponse {
+  oneof result {
+    ReadIndex index = 1;
+    string not_primary = 2;
+    string rejected = 3;
+  }
+}
+
+message ReadIndex {
+  uint64 primary = 1;
+  LogId noop = 2;
+  optional LogId committed = 3;
+}

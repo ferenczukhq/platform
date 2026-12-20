@@ -1,5 +1,6 @@
 //! [`RaftLog`], the implementation of the `czuk-log` contract on openraft.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -17,7 +18,7 @@ use openraft::{Raft, ServerState};
 use crate::config::TypeConfig;
 use crate::machine::Machine;
 use crate::primary::{Attempt, Endpoint, QUORUM_TIMEOUT, ReadIndex};
-use crate::router::{Router, Undelivered};
+use crate::transport::{Reply, Transport, Undelivered};
 
 const NO_PRIMARY: &str = "no primary is known";
 const NO_MEMBERSHIP: &str = "membership changes are not implemented yet";
@@ -49,20 +50,24 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(10);
 ///   no quorum commits within five seconds returns
 ///   [`ProposeError::UnknownOutcome`]; retry it with the same session and
 ///   request number.
+/// - A write answered by the primary returns once the member it was sent to
+///   has applied it too, or after five more seconds if that member lags, so
+///   that the member's own [`Log::status`] reflects the write.
 /// - [`Log::read`] on any member is linearizable: the member asks the
 ///   primary for its read index, which the primary confirms with a quorum,
 ///   waits until it has applied up to that index, and answers from its own
 ///   state. A read that cannot get a read index, or that the member cannot
 ///   catch up with within five seconds, is rejected.
 /// - Membership operations and [`Log::transfer_primary`] are rejected.
-/// - Replicas keep their log and snapshots in memory and talk to each other
-///   in process; see [`LocalCluster`](crate::LocalCluster).
+/// - Replicas keep their log and snapshots in memory. They talk to each
+///   other over gRPC (see [`GrpcNode`](crate::grpc::GrpcNode)) or in process
+///   (see [`LocalCluster`](crate::LocalCluster)).
 pub struct RaftLog<S: StateMachine> {
     pub(crate) node: u64,
     pub(crate) raft: Raft<TypeConfig, Machine<S>>,
     pub(crate) machine: Machine<S>,
     endpoint: Endpoint<S>,
-    router: Router<S>,
+    transport: Arc<dyn Transport>,
 }
 
 impl<S: StateMachine> Clone for RaftLog<S> {
@@ -72,19 +77,23 @@ impl<S: StateMachine> Clone for RaftLog<S> {
             raft: self.raft.clone(),
             machine: self.machine.clone(),
             endpoint: self.endpoint.clone(),
-            router: self.router.clone(),
+            transport: Arc::clone(&self.transport),
         }
     }
 }
 
 impl<S: StateMachine> RaftLog<S> {
-    pub(crate) fn new(endpoint: Endpoint<S>, machine: Machine<S>, router: Router<S>) -> Self {
+    pub(crate) fn new(
+        endpoint: Endpoint<S>,
+        machine: Machine<S>,
+        transport: Arc<dyn Transport>,
+    ) -> Self {
         Self {
             node: endpoint.node,
             raft: endpoint.raft.clone(),
             machine,
             endpoint,
-            router,
+            transport,
         }
     }
 
@@ -125,7 +134,8 @@ impl<S: StateMachine> RaftLog<S> {
     /// `None` to try again.
     async fn on_primary<T, E, F>(
         &self,
-        attempt: impl Fn(Endpoint<S>) -> F,
+        local: impl Fn(Endpoint<S>) -> F,
+        remote: impl Fn(&dyn Transport, u64) -> Reply<Result<T, Attempt<E>>>,
         rejected: impl Fn(String) -> E,
         lost: impl Fn() -> Option<E>,
     ) -> Result<T, E>
@@ -135,15 +145,13 @@ impl<S: StateMachine> RaftLog<S> {
         let deadline = Instant::now() + SETTLE;
         loop {
             let refusal = match self.known_primary() {
-                Some(primary) if primary == self.node => {
-                    match attempt(self.endpoint.clone()).await {
-                        Ok(answer) => return Ok(answer),
-                        Err(Attempt::Failed(error)) => return Err(error),
-                        Err(Attempt::NotPrimary(refusal)) => refusal,
-                    }
-                }
+                Some(primary) if primary == self.node => match local(self.endpoint.clone()).await {
+                    Ok(answer) => return Ok(answer),
+                    Err(Attempt::Failed(error)) => return Err(error),
+                    Err(Attempt::NotPrimary(refusal)) => refusal,
+                },
                 Some(primary) => {
-                    match self.router.forward(self.node, primary, &attempt).await {
+                    match remote(self.transport.as_ref(), primary).await {
                         Ok(Ok(answer)) => return Ok(answer),
                         Ok(Err(Attempt::Failed(error))) => return Err(error),
                         Ok(Err(Attempt::NotPrimary(refusal))) => refusal,
@@ -167,12 +175,31 @@ impl<S: StateMachine> RaftLog<S> {
         }
     }
 
+    /// Writes `kind` through the primary. When the entry was written, also
+    /// waits, for up to five seconds, until this member has applied it, so
+    /// that this member's own state reflects the write when the caller gets
+    /// its answer, wherever the primary is.
     async fn write(&self, kind: EntryKind) -> Result<Outcome, ProposeError> {
+        let outcome = self.write_on_primary(kind).await?;
+        if let Some(position) = written_at(&outcome) {
+            // Committed either way: a member that lags behind still
+            // returns the outcome.
+            let _caught_up = self
+                .raft
+                .wait(Some(QUORUM_TIMEOUT))
+                .applied_index_at_least(Some(position.get()), "write applied here")
+                .await;
+        }
+        Ok(outcome)
+    }
+
+    async fn write_on_primary(&self, kind: EntryKind) -> Result<Outcome, ProposeError> {
         self.on_primary(
             |primary| {
                 let kind = kind.clone();
                 async move { primary.write(kind).await }
             },
+            |transport, primary| transport.forward_write(self.node, primary, kind.clone()),
             ProposeError::Rejected,
             || Some(ProposeError::UnknownOutcome),
         )
@@ -186,6 +213,7 @@ impl<S: StateMachine> RaftLog<S> {
         let index: ReadIndex = self
             .on_primary(
                 |primary| async move { primary.read_index().await },
+                |transport, primary| transport.read_index(self.node, primary),
                 ReadError::Rejected,
                 // Asking for a read index changes nothing: ask again.
                 || None,
@@ -276,5 +304,16 @@ impl<S: StateMachine> Log for RaftLog<S> {
             applied,
             self.machine.version(),
         )
+    }
+}
+
+/// Where the entry an outcome describes was applied, for outcomes that
+/// change the state.
+fn written_at(outcome: &Outcome) -> Option<Position> {
+    match outcome {
+        Outcome::SessionOpened(session) => u64::try_from(session.get()).ok().map(Position::new),
+        Outcome::Applied(committed) | Outcome::Duplicate(committed) => Some(committed.position),
+        Outcome::Upgraded(position) => Some(*position),
+        _ => None,
     }
 }

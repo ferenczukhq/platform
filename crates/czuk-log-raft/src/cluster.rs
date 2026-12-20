@@ -246,7 +246,11 @@ impl<S: StateMachine> LocalCluster<S> {
         let clock: Clock = Arc::new(move || node_clock(NodeId::new(node)));
         let endpoint = Endpoint::new(node, raft, clock);
         self.router.add(node, endpoint.clone());
-        Ok(RaftLog::new(endpoint, machine, self.router.clone()))
+        Ok(RaftLog::new(
+            endpoint,
+            machine,
+            Arc::new(self.router.clone()),
+        ))
     }
 
     /// The member `node`, if it exists and has not crashed.

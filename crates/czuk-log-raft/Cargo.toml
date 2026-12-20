@@ -13,10 +13,19 @@ czuk-log = { path = "../czuk-log" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
 openraft-rt-tokio = "=0.10.2"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+prost = "0.14"
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "server", "channel", "tls-ring"] }
+tonic-prost = "0.14"
+x509-parser = "0.18"
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 czuk-log-conformance = { path = "../czuk-log-conformance" }
+rcgen = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 
 [lints]

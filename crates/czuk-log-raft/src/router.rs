@@ -19,8 +19,13 @@ use openraft::{BasicNode, Raft, RaftNetworkV2};
 
 use crate::config::{Snapshot, TypeConfig};
 use crate::machine::Machine;
-use crate::primary::Endpoint;
+use czuk_log::format::EntryKind;
+use czuk_log::replica::Outcome;
+use czuk_log::{ProposeError, ReadError};
+
+use crate::primary::{Attempt, Endpoint, ReadIndex};
 use crate::rng::SplitMix64;
+use crate::transport::{Reply, Transport, Undelivered};
 
 type Vote = <TypeConfig as openraft::RaftTypeConfig>::Vote;
 type RaftOf<S> = Raft<TypeConfig, Machine<S>>;
@@ -54,25 +59,6 @@ struct RouterInner<S: StateMachine> {
     isolated: BTreeSet<u64>,
     faults: NetworkFaults,
     rng: SplitMix64,
-}
-
-/// Why a message got no answer.
-#[derive(Debug)]
-pub(crate) enum Undelivered {
-    /// The receiver could not be reached at all (isolated or down), as when
-    /// a connection is refused: the message definitely did not arrive.
-    Refused(String),
-    /// The message or its answer was lost on the way: the receiver may or
-    /// may not have handled it.
-    Lost(String),
-}
-
-impl std::fmt::Display for Undelivered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Refused(reason) | Self::Lost(reason) => f.write_str(reason),
-        }
-    }
 }
 
 /// Where and how one message is delivered.
@@ -185,19 +171,34 @@ impl<S: StateMachine> Router<S> {
         }
         Ok(reply)
     }
+}
 
-    /// Forwards a client request from `source` to the primary `target`
-    /// and returns its answer, or why none came back.
-    pub(crate) async fn forward<T, F>(
+impl<S: StateMachine> Transport for Router<S> {
+    fn forward_write(
         &self,
         source: u64,
         target: u64,
-        handle: impl FnOnce(Endpoint<S>) -> F,
-    ) -> Result<T, Undelivered>
-    where
-        F: Future<Output = T>,
-    {
-        self.deliver(source, target, handle).await
+        kind: EntryKind,
+    ) -> Reply<Result<Outcome, Attempt<ProposeError>>> {
+        let router = self.clone();
+        Box::pin(async move {
+            router
+                .deliver(source, target, |primary| async move {
+                    primary.write(kind).await
+                })
+                .await
+        })
+    }
+
+    fn read_index(&self, source: u64, target: u64) -> Reply<Result<ReadIndex, Attempt<ReadError>>> {
+        let router = self.clone();
+        Box::pin(async move {
+            router
+                .deliver(source, target, |primary| async move {
+                    primary.read_index().await
+                })
+                .await
+        })
     }
 }
 

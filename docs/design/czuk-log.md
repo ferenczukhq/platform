@@ -191,10 +191,11 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 
 ## 10. Transport
 
-- gRPC (tonic) over HTTP/2 with mutual TLS (rustls) between replicas, for consensus messages (replication, votes, snapshots) and for request forwarding to the primary.
-- Standard X.509 certificates, compatible with automated rotation and workload identity.
-- On connection, replicas exchange protocol and format versions and refuse incompatible peers. When in doubt, stopping is safer than diverging.
-- The transport is an internal trait and is not part of the public contract. It can be replaced (for example by QUIC or a custom binary protocol) if measurements show a bottleneck.
+- Members talk to each other through one gRPC service (tonic) over HTTP/2 with mutual TLS (rustls), for consensus messages (replication, votes, snapshots) and for requests forwarded to the primary (ADR-0008). The protocol is specified in [czuk-log-replica-protocol.md](czuk-log-replica-protocol.md).
+- Standard X.509 certificates, signed by one authority per cluster and compatible with automated rotation and workload identity. A member's certificate names it (`node-<id>.<cluster>`), and both sides of every connection check that name, so that one member cannot speak for another.
+- On connection, members exchange protocol and format versions and the cluster name, and refuse incompatible peers. When in doubt, stopping is safer than diverging.
+- Log entries and snapshots travel in the storage format, with its checksums; openraft's types are converted to explicit protocol messages, never serialized as they are, so the protocol is versioned independently of openraft.
+- The transport is an internal trait and is not part of the public contract. Tests and simulations use an in-process implementation with injected faults; it can be replaced (for example by QUIC or a custom binary protocol) if measurements show a bottleneck.
 
 ## 11. Upgrades and migration
 

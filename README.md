@@ -9,21 +9,22 @@ The foundation layer intended to be shared by
 
 Early development. The repository holds the design of the first platform
 function, the contract that products use to embed it, an in-memory reference
-implementation of that contract, and a replicated implementation on openraft
-whose replicas run in a single process, with in-memory storage and an
-in-process network, and a deterministic simulation that checks the
-guarantees of that implementation under injected faults.
+implementation of that contract, a replicated implementation on openraft
+whose members talk over gRPC with mutual TLS or, for tests, inside one
+process, with storage kept in memory, and a deterministic simulation that
+checks the guarantees of that implementation under injected faults.
 
 | Crate | Description | Status |
 |---|---|---|
 | [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product: the contract, the storage format and the in-memory reference implementation | Contract defined; in-memory reference implementation |
-| [`czuk-log-raft`](crates/czuk-log-raft) | Implementation of the `czuk-log` contract on openraft | Replication between members of one process; every member serves requests; no network transport or durable storage yet |
+| [`czuk-log-raft`](crates/czuk-log-raft) | Implementation of the `czuk-log` contract on openraft | Replication between members over gRPC with mutual TLS, or in one process for tests; every member serves requests; no durable storage yet |
 | [`czuk-log-conformance`](crates/czuk-log-conformance) | Conformance test suite for implementations of the `czuk-log` contract | Version 0: behaviour without faults, through one member |
 | [`czuk-log-sim`](crates/czuk-log-sim) | Deterministic simulation of `czuk-log-raft` clusters under injected faults | Crashes, partitions, lost and delayed messages and clock skew in one process; reproducible from a seed |
 
 ## Documentation
 
 - [czuk-log design](docs/design/czuk-log.md)
+- [czuk-log replica protocol](docs/design/czuk-log-replica-protocol.md)
 - [Architecture decision records](docs/adr/)
 
 ## Building

@@ -32,7 +32,7 @@ Reads use the read index policy, not leader leases: a lease is only safe if the 
 - Read load is spread over every member; each read still costs the primary one quorum round trip to confirm its leadership.
 - A member that falls behind serves reads later, never staler.
 - Forwarding adds one place where a write's outcome becomes unknown; client sessions make the retry safe.
-- Until the network transport exists (ADR-0008), forwarded requests and read indexes travel inside one process; their wire messages will be defined with the transport.
+- Forwarded requests and read indexes travel in the replica protocol (ADR-0008), as `ForwardWrite` and `ReadIndex` calls ([czuk-log-replica-protocol.md](../design/czuk-log-replica-protocol.md)), or inside one process in tests.
 
 ## Alternatives considered
 
