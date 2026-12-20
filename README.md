@@ -1,5 +1,7 @@
 # Ferenczuk Platform
 
+[![CI](https://github.com/ferenczukhq/platform/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/ferenczukhq/platform/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+
 The foundation layer intended to be shared by
 [Volhynia](https://github.com/ferenczukhq/volhynia),
 [Galicia](https://github.com/ferenczukhq/galicia) and
