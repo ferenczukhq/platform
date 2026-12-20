@@ -83,6 +83,17 @@ pub(crate) fn check(
         }
     }
 
+    // A command refused with a definite `Rejected` is never applied.
+    for command in &observations.rejected {
+        if let Some(position) = positions.get(command.as_slice()) {
+            return Err(format!(
+                "command {} was rejected but applied at {}",
+                describe(command),
+                position.get()
+            ));
+        }
+    }
+
     // A read returns a prefix of the history that holds every command
     // acknowledged before it started (G4).
     let commands: Vec<&[u8]> = history.iter().map(|a| a.command.as_slice()).collect();
@@ -137,6 +148,7 @@ mod tests {
                 (command(1, 2), Position::new(5)),
             ],
             abandoned: Vec::new(),
+            rejected: vec![command(3, 1)],
             reads: vec![ObservedRead {
                 acknowledged_before: 1,
                 commands: vec![command(1, 1), command(2, 1)],
@@ -181,6 +193,14 @@ mod tests {
         observations.acknowledged[1].1 = Position::new(4);
         let error = check(&[(1, history())], &observations).unwrap_err();
         assert!(error.contains("but applied at"), "{error}");
+    }
+
+    #[test]
+    fn a_rejected_command_that_was_applied_is_reported() {
+        let mut observations = observed();
+        observations.rejected.push(command(2, 1));
+        let error = check(&[(1, history())], &observations).unwrap_err();
+        assert!(error.contains("rejected but applied"), "{error}");
     }
 
     #[test]

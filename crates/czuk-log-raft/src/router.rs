@@ -1,6 +1,7 @@
 //! An in-process network: replicas call each other's openraft handles
-//! directly. For tests and simulations, members can be isolated, and
-//! messages can be lost or delayed.
+//! directly, and members forward client requests to the primary. For tests
+//! and simulations, members can be isolated, and messages can be lost or
+//! delayed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -18,6 +19,7 @@ use openraft::{BasicNode, Raft, RaftNetworkV2};
 
 use crate::config::{Snapshot, TypeConfig};
 use crate::machine::Machine;
+use crate::primary::Endpoint;
 use crate::rng::SplitMix64;
 
 type Vote = <TypeConfig as openraft::RaftTypeConfig>::Vote;
@@ -48,15 +50,34 @@ impl<S: StateMachine> Clone for Router<S> {
 }
 
 struct RouterInner<S: StateMachine> {
-    nodes: BTreeMap<u64, RaftOf<S>>,
+    nodes: BTreeMap<u64, Endpoint<S>>,
     isolated: BTreeSet<u64>,
     faults: NetworkFaults,
     rng: SplitMix64,
 }
 
+/// Why a message got no answer.
+#[derive(Debug)]
+pub(crate) enum Undelivered {
+    /// The receiver could not be reached at all (isolated or down), as when
+    /// a connection is refused: the message definitely did not arrive.
+    Refused(String),
+    /// The message or its answer was lost on the way: the receiver may or
+    /// may not have handled it.
+    Lost(String),
+}
+
+impl std::fmt::Display for Undelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(reason) | Self::Lost(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Where and how one message is delivered.
 struct Route<S: StateMachine> {
-    raft: RaftOf<S>,
+    endpoint: Endpoint<S>,
     delay: Duration,
     lose_reply: bool,
 }
@@ -80,8 +101,8 @@ impl<S: StateMachine> Router<S> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn add(&self, node: u64, raft: RaftOf<S>) {
-        self.lock().nodes.insert(node, raft);
+    pub(crate) fn add(&self, node: u64, endpoint: Endpoint<S>) {
+        self.lock().nodes.insert(node, endpoint);
     }
 
     pub(crate) fn remove(&self, node: u64) {
@@ -109,23 +130,23 @@ impl<S: StateMachine> Router<S> {
     }
 
     /// How a message from `source` reaches `target`, if it does.
-    fn route(&self, source: u64, target: u64) -> Result<Route<S>, Unreachable<TypeConfig>> {
+    fn route(&self, source: u64, target: u64) -> Result<Route<S>, Undelivered> {
         let mut inner = self.lock();
         if inner.isolated.contains(&source) || inner.isolated.contains(&target) {
-            return Err(unreachable(format!(
+            return Err(Undelivered::Refused(format!(
                 "node {source} cannot reach node {target}"
             )));
         }
-        let raft = inner
+        let endpoint = inner
             .nodes
             .get(&target)
             .cloned()
-            .ok_or_else(|| unreachable(format!("node {target} is down")))?;
+            .ok_or_else(|| Undelivered::Refused(format!("node {target} is down")))?;
         let faults = inner.faults;
         let lost = faults.loss_permille > 0 && inner.rng.chance(faults.loss_permille);
         let lose_reply = lost && inner.rng.below(2) == 0;
         if lost && !lose_reply {
-            return Err(unreachable(format!(
+            return Err(Undelivered::Lost(format!(
                 "message from node {source} to node {target} lost"
             )));
         }
@@ -134,10 +155,49 @@ impl<S: StateMachine> Router<S> {
             _ => Duration::ZERO,
         };
         Ok(Route {
-            raft,
+            endpoint,
             delay,
             lose_reply,
         })
+    }
+
+    /// Delivers one message from `source` to `target`: waits for the
+    /// simulated delay, lets `handle` run on the receiver, and may still
+    /// lose the reply.
+    async fn deliver<T, F>(
+        &self,
+        source: u64,
+        target: u64,
+        handle: impl FnOnce(Endpoint<S>) -> F,
+    ) -> Result<T, Undelivered>
+    where
+        F: Future<Output = T>,
+    {
+        let route = self.route(source, target)?;
+        if !route.delay.is_zero() {
+            tokio::time::sleep(route.delay).await;
+        }
+        let reply = handle(route.endpoint).await;
+        if route.lose_reply {
+            return Err(Undelivered::Lost(format!(
+                "reply from node {target} to node {source} lost"
+            )));
+        }
+        Ok(reply)
+    }
+
+    /// Forwards a client request from `source` to the primary `target`
+    /// and returns its answer, or why none came back.
+    pub(crate) async fn forward<T, F>(
+        &self,
+        source: u64,
+        target: u64,
+        handle: impl FnOnce(Endpoint<S>) -> F,
+    ) -> Result<T, Undelivered>
+    where
+        F: Future<Output = T>,
+    {
+        self.deliver(source, target, handle).await
     }
 }
 
@@ -172,8 +232,7 @@ pub(crate) struct Connection<S: StateMachine> {
 }
 
 impl<S: StateMachine> Connection<S> {
-    /// Delivers one message: waits for the simulated delay, hands the
-    /// message to the receiver, and may still lose the reply.
+    /// Delivers one openraft message to the target's openraft handle.
     async fn deliver<T, E, F>(
         &self,
         send: impl FnOnce(RaftOf<S>) -> F,
@@ -182,20 +241,11 @@ impl<S: StateMachine> Connection<S> {
         F: Future<Output = Result<T, E>>,
         E: std::fmt::Display,
     {
-        let route = self.router.route(self.source, self.target)?;
-        if !route.delay.is_zero() {
-            tokio::time::sleep(route.delay).await;
-        }
-        let reply = send(route.raft)
+        self.router
+            .deliver(self.source, self.target, |endpoint| send(endpoint.raft))
             .await
-            .map_err(|error| unreachable(error.to_string()))?;
-        if route.lose_reply {
-            return Err(unreachable(format!(
-                "reply from node {} to node {} lost",
-                self.target, self.source
-            )));
-        }
-        Ok(reply)
+            .map_err(|undelivered| unreachable(undelivered.to_string()))?
+            .map_err(|error| unreachable(error.to_string()))
     }
 }
 

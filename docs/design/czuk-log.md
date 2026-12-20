@@ -151,11 +151,11 @@ All of these decisions (duplicates, expiry, eviction and ordering) are taken whe
 
 ### 6.5 Reads are linearizable only
 
-A read served by any member reflects every command committed before the read started. The member confirms with the primary which position it must have applied, waits until it has applied that position, and then serves the read. Lease-based reads and stale follower reads are deliberately left out of the contract: in a financial system a stale balance is an error, not an optimisation.
+A read served by any member reflects every command committed before the read started. The member asks the primary for a read index, which the primary confirms with a quorum, waits until it has applied that position, and then serves the read (ADR-0012). Lease-based reads and stale follower reads are deliberately left out of the contract: in a financial system a stale balance is an error, not an optimisation.
 
 ### 6.6 Any member accepts requests
 
-Clients can reach any member, usually through a load balancer. When a request needs consensus and the member is not the primary, the member forwards it to the primary over the private network and returns the response. There is no redirect error in the public contract. Forwarding is one more place where an outcome can become unknown; client sessions cover it.
+Clients can reach any member, usually through a load balancer. When a request needs consensus and the member is not the primary, the member forwards it to the primary over the private network and returns the response; the primary proposes the consensus time and never forwards the request again (ADR-0012). There is no redirect error in the public contract. Forwarding is one more place where an outcome can become unknown; client sessions cover it.
 
 ### 6.7 ConsensusTime
 
@@ -211,7 +211,7 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 ## 12. Testing
 
 - **Conformance suite.** Tests written against the contract, not against openraft. Any implementation of `czuk-log` must pass them (ADR-0009). They check G1 to G6 under injected faults: network partitions and delays, crashes and restarts, disk corruption, membership changes, mixed-version clusters and migration by replay.
-- **Deterministic simulation.** The `czuk-log-sim` crate runs a `czuk-log-raft` cluster on a single-threaded tokio runtime with paused time. Simulated clients open sessions, propose commands, retry them after an unknown outcome and read, while the simulation crashes and restarts members, isolates them, loses and delays messages, lets time pass and gives each member a clock that is off by up to a second. Every choice follows from one `u64` seed. At the end the simulation heals the cluster and checks that every member applied the same history (G2), that no command was applied twice (G3), that every acknowledged command was applied at the position acknowledged (G1, G3), that every read returned a prefix of the log holding every command acknowledged before it (G4), and that consensus time never decreases. The same seed gives the same run, event for event: elections follow from per-member election timeouts drawn from the seed, network faults from the seed, and openraft runs on tokio with a watch channel that wakes waiting tasks in a fixed order (tokio's own channel wakes them in a random order). Disk corruption stops the member that reads it, by design, so it is covered by targeted tests instead.
+- **Deterministic simulation.** The `czuk-log-sim` crate runs a `czuk-log-raft` cluster on a single-threaded tokio runtime with paused time. Simulated clients send each request to any running member; they open sessions, propose commands, retry them after an unknown outcome and read, while the simulation crashes and restarts members, isolates them, loses and delays messages, lets time pass and gives each member a clock that is off by up to a second. Every choice follows from one `u64` seed. At the end the simulation heals the cluster and checks that every member applied the same history (G2), that no command was applied twice (G3), that no command refused with a definite `Rejected` was applied, that every acknowledged command was applied at the position acknowledged (G1, G3), that every read returned a prefix of the log holding every command acknowledged before it (G4), and that consensus time never decreases. The same seed gives the same run, event for event: elections follow from per-member election timeouts drawn from the seed, network faults from the seed, and openraft runs on tokio with a watch channel that wakes waiting tasks in a fixed order (tokio's own channel wakes them in a random order). Disk corruption stops the member that reads it, by design, so it is covered by targeted tests instead.
 
 ## 13. Failure modes
 
@@ -229,8 +229,8 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 ## 14. Open questions
 
 1. Resolved: client session expiry and the maximum size of the session table (section 6.4, ADR-0010).
-2. Linearizable reads served by followers: confirm the exact openraft mechanism.
-3. Forwarding to the primary: design inside the facade (openraft reports the known leader; forwarding is ours).
+2. Resolved: linearizable reads served by followers use openraft's read index, obtained from the primary (section 6.5, ADR-0012).
+3. Resolved: forwarding to the primary, one hop, inside the facade (section 6.6, ADR-0012).
 4. openraft's `raft-kv-memstore-dedup` example: study it for the client sessions design.
 5. Default quorum configuration (majority or one of openraft's flexible quorum memberships) and the minimum cluster size. The first openraft implementation uses majority quorums with three voters; the default for production clusters remains open.
 6. Snapshot frequency and log compaction policy.

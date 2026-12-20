@@ -1,9 +1,9 @@
 //! Behaviour of a three-member cluster beyond the conformance suite:
-//! identical replicas, the primary serving requests, and failover.
+//! identical replicas and failover.
 
 use std::time::Duration;
 
-use czuk_log::{Log, Position, ProposeError, RequestNumber, Role};
+use czuk_log::{Log, Position, RequestNumber};
 use czuk_log_conformance::Probe;
 use czuk_log_raft::{LocalCluster, RaftLog};
 
@@ -56,40 +56,6 @@ fn every_replica_applies_the_same_commands() {
             );
             assert_eq!(history(member), expected, "replica {}", member.node());
         }
-    });
-}
-
-#[test]
-fn only_the_primary_serves_requests() {
-    runtime().block_on(async {
-        let cluster = LocalCluster::<Probe>::builder()
-            .start(|_| Probe::new())
-            .await
-            .unwrap();
-        let primary = cluster.wait_for_primary(None, WAIT).await.unwrap();
-        assert_eq!(primary.status().role, Role::Primary);
-
-        let follower = cluster
-            .members()
-            .find(|member| member.node() != primary.node())
-            .unwrap();
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while follower.status().primary != Some(primary.node())
-            || follower.status().role != Role::Voter
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "follower joins as a voter and learns the primary"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(follower.status().role, Role::Voter);
-        assert_eq!(follower.status().primary, Some(primary.node()));
-        assert!(matches!(
-            follower.open_session().await,
-            Err(ProposeError::Rejected(_))
-        ));
-        assert!(follower.read(Vec::new()).await.is_err());
     });
 }
 

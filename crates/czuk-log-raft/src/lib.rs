@@ -13,8 +13,9 @@
 //!
 //! Early development. [`LocalCluster`] runs every replica in one process,
 //! with an in-process network, storage kept in memory and majority quorums,
-//! and injects faults for tests and simulations. Only the primary serves
-//! requests; forwarding, a network transport, durable storage and
+//! and injects faults for tests and simulations. Every member serves every
+//! request: members forward writes to the primary and serve linearizable
+//! reads themselves (ADR-0012). A network transport, durable storage and
 //! membership changes are not implemented yet.
 //!
 //! openraft runs on tokio, with a watch channel that wakes waiting tasks in
@@ -27,6 +28,7 @@ mod config;
 mod disk;
 mod log_store;
 mod machine;
+mod primary;
 mod raft_log;
 mod rng;
 mod router;

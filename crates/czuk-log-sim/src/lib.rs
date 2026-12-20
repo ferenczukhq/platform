@@ -2,7 +2,9 @@
 //!
 //! [`run`] starts a [`LocalCluster`] of [`Probe`] state machines on a
 //! single-threaded tokio runtime with paused time, then lets simulated
-//! clients propose and read while it crashes and restarts members, cuts
+//! clients propose and read through any running member, which forwards to
+//! the primary when it is not the primary, while it crashes and restarts
+//! members, cuts
 //! them off, loses and delays messages and lets time pass. Every choice
 //! follows from one `u64` seed, so a seed that breaks a guarantee breaks it
 //! again on every run.
@@ -13,6 +15,7 @@
 //! - every member applied the same commands at the same positions, with the
 //!   same consensus time (G2), which never decreases;
 //! - every command was applied at most once (G3);
+//! - no command refused with a definite `Rejected` was applied;
 //! - every acknowledged command was applied, at the position acknowledged
 //!   (G1, G3);
 //! - every read returned a prefix of the log holding every command
@@ -259,15 +262,9 @@ impl Simulation {
         Ok(())
     }
 
-    /// Where a client sends its next request: usually the primary,
-    /// sometimes any running member.
-    async fn target(&mut self, cluster: &LocalCluster<Probe>) -> Option<RaftLog<Probe>> {
-        if self.rng.percent(80) {
-            return cluster
-                .wait_for_primary(None, Duration::from_secs(2))
-                .await
-                .cloned();
-        }
+    /// Where a client sends its next request: any running member, which
+    /// forwards it to the primary when it is not the primary.
+    fn target(&mut self, cluster: &LocalCluster<Probe>) -> Option<RaftLog<Probe>> {
         let members: Vec<&RaftLog<Probe>> = cluster.members().collect();
         if members.is_empty() {
             return None;
@@ -279,9 +276,8 @@ impl Simulation {
     async fn client(&mut self, cluster: &LocalCluster<Probe>, step: u64) {
         let index = self.rng.index(self.clients.len());
         let read = self.rng.percent(15);
-        let Some(member) = self.target(cluster).await else {
-            self.trace
-                .push(format!("{step}: c{index} finds no primary"));
+        let Some(member) = self.target(cluster) else {
+            self.trace.push(format!("{step}: c{index} finds no member"));
             return;
         };
         let to = member.node().get();
@@ -331,6 +327,7 @@ impl Simulation {
                 session,
                 request: RequestNumber::new(client.next_request),
                 command: command(client.id, client.next_sequence),
+                uncertain: false,
             };
             client.next_request += 1;
             client.next_sequence += 1;
@@ -362,7 +359,23 @@ impl Simulation {
                 self.observations.abandoned.push(pending.command);
                 format!("{what} -> unknown session")
             }
-            Err(error) => format!("{what} -> {error}"),
+            Err(ProposeError::Rejected(reason)) if !pending.uncertain => {
+                // A definite refusal: the command must never be applied.
+                // The client gives it up and sends its next command with
+                // the same request number.
+                client.pending = None;
+                client.next_request = pending.request.get();
+                self.observations.rejected.push(pending.command);
+                format!("{what} -> rejected: {reason}")
+            }
+            Err(error) => {
+                // Either the outcome is unknown, or an earlier attempt's
+                // was: retry the same request later.
+                if let Some(pending) = client.pending.as_mut() {
+                    pending.uncertain |= matches!(error, ProposeError::UnknownOutcome);
+                }
+                format!("{what} -> {error}")
+            }
         };
         self.trace.push(format!("{step}: c{index} @{to} {line}"));
     }

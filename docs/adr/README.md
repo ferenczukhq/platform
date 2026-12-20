@@ -13,5 +13,6 @@
 | [0009](0009-conformance-test-suite.md) | A conformance test suite for the czuk-log contract | Accepted |
 | [0010](0010-client-session-expiry.md) | Client sessions expire by idle timeout and are evicted when the table is full | Accepted |
 | [0011](0011-replicated-decisions-at-apply-time.md) | Replicated decisions are made at apply time | Accepted |
+| [0012](0012-forwarding-and-follower-reads.md) | Forwarding to the primary and reads on any member | Accepted |
 
 Designs: [czuk-log](../design/czuk-log.md).

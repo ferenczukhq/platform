@@ -13,7 +13,8 @@ use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 
 use crate::disk::Disk;
 use crate::machine::Machine;
-use crate::raft_log::{Clock, RaftLog};
+use crate::primary::{Clock, Endpoint};
+use crate::raft_log::RaftLog;
 use crate::rng::SplitMix64;
 use crate::router::{NetworkFaults, Router};
 
@@ -241,10 +242,11 @@ impl<S: StateMachine> LocalCluster<S> {
         )
         .await
         .map_err(cluster_error)?;
-        self.router.add(node, raft.clone());
         let node_clock = Arc::clone(&self.clock);
         let clock: Clock = Arc::new(move || node_clock(NodeId::new(node)));
-        Ok(RaftLog::new(node, raft, machine, clock))
+        let endpoint = Endpoint::new(node, raft, clock);
+        self.router.add(node, endpoint.clone());
+        Ok(RaftLog::new(endpoint, machine, self.router.clone()))
     }
 
     /// The member `node`, if it exists and has not crashed.

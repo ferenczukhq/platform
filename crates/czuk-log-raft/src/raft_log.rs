@@ -1,6 +1,5 @@
 //! [`RaftLog`], the implementation of the `czuk-log` contract on openraft.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -8,29 +7,26 @@ use tokio::time::Instant;
 use czuk_log::format::EntryKind;
 use czuk_log::replica::Outcome;
 use czuk_log::{
-    Committed, ConsensusTime, Epoch, Log, MembershipError, NodeId, Position, ProposeError,
-    ReadError, RequestNumber, Role, SessionId, StateMachine, StateMachineVersion, Status,
+    Committed, Epoch, Log, MembershipError, NodeId, Position, ProposeError, ReadError,
+    RequestNumber, Role, SessionId, StateMachine, StateMachineVersion, Status,
 };
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ClientWriteError, RaftError};
-use openraft::raft::ReadPolicy;
+use openraft::raft::linearizable_read::Linearizer;
 use openraft::{Raft, ServerState};
 
-use crate::config::{Proposal, TypeConfig};
+use crate::config::TypeConfig;
 use crate::machine::Machine;
+use crate::primary::{Attempt, Endpoint, QUORUM_TIMEOUT, ReadIndex};
+use crate::router::{Router, Undelivered};
 
-const NOT_PRIMARY: &str = "this member is not the primary; forwarding is not implemented yet";
+const NO_PRIMARY: &str = "no primary is known";
 const NO_MEMBERSHIP: &str = "membership changes are not implemented yet";
 
-/// How long a new primary keeps retrying a request it refused before
-/// writing anything, while its leadership is not yet confirmed.
+/// How long a member keeps trying to reach a primary for a request that
+/// nothing has written yet: while an election runs, or while a new
+/// primary's leadership is not yet confirmed by a quorum.
 const SETTLE: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(10);
-/// How long a write or a read waits for a quorum. openraft waits without
-/// limit, so a primary cut off from the others would never answer.
-const QUORUM_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(crate) type Clock = Arc<dyn Fn() -> ConsensusTime + Send + Sync>;
 
 /// One member of a `czuk-log` cluster, running on openraft.
 ///
@@ -39,19 +35,25 @@ pub(crate) type Clock = Arc<dyn Fn() -> ConsensusTime + Send + Sync>;
 /// the shared [`Replica`](czuk_log::replica::Replica), so all replicas take
 /// the same decisions at the same positions.
 ///
-/// Current limitations, to be lifted in later versions:
+/// Every member serves every request (ADR-0012):
 ///
-/// - Only the primary serves [`Log::propose`], [`Log::open_session`],
-///   [`Log::propose_upgrade`] and [`Log::read`]; other members reject them
-///   with a definite [`ProposeError::Rejected`] or [`ReadError::Rejected`]
-///   instead of forwarding them to the primary. A primary whose leadership
-///   is not yet confirmed by a quorum (right after an election) retries for
-///   up to two seconds before rejecting, because nothing was written yet.
-/// - A write that fails after its entry was handed to openraft (lost
-///   leadership, shutdown) or that no quorum commits within five seconds
-///   returns [`ProposeError::UnknownOutcome`]; retry it with the same
-///   session and request number. A read that no quorum confirms within five
-///   seconds is rejected.
+/// - A member that is not the primary forwards [`Log::open_session`],
+///   [`Log::propose`] and [`Log::propose_upgrade`] to the primary it knows.
+///   The primary stamps the entry with its own clock and never forwards it
+///   again. While no primary is known, while the one it knows cannot be
+///   reached, or while a new primary's leadership is not yet confirmed, the
+///   member tries again for up to two seconds and then rejects the request
+///   with a definite [`ProposeError::Rejected`].
+/// - A write whose forwarded request or answer is lost, that fails after
+///   its entry was handed to openraft (lost leadership, shutdown), or that
+///   no quorum commits within five seconds returns
+///   [`ProposeError::UnknownOutcome`]; retry it with the same session and
+///   request number.
+/// - [`Log::read`] on any member is linearizable: the member asks the
+///   primary for its read index, which the primary confirms with a quorum,
+///   waits until it has applied up to that index, and answers from its own
+///   state. A read that cannot get a read index, or that the member cannot
+///   catch up with within five seconds, is rejected.
 /// - Membership operations and [`Log::transfer_primary`] are rejected.
 /// - Replicas keep their log and snapshots in memory and talk to each other
 ///   in process; see [`LocalCluster`](crate::LocalCluster).
@@ -59,7 +61,8 @@ pub struct RaftLog<S: StateMachine> {
     pub(crate) node: u64,
     pub(crate) raft: Raft<TypeConfig, Machine<S>>,
     pub(crate) machine: Machine<S>,
-    clock: Clock,
+    endpoint: Endpoint<S>,
+    router: Router<S>,
 }
 
 impl<S: StateMachine> Clone for RaftLog<S> {
@@ -68,23 +71,20 @@ impl<S: StateMachine> Clone for RaftLog<S> {
             node: self.node,
             raft: self.raft.clone(),
             machine: self.machine.clone(),
-            clock: Arc::clone(&self.clock),
+            endpoint: self.endpoint.clone(),
+            router: self.router.clone(),
         }
     }
 }
 
 impl<S: StateMachine> RaftLog<S> {
-    pub(crate) fn new(
-        node: u64,
-        raft: Raft<TypeConfig, Machine<S>>,
-        machine: Machine<S>,
-        clock: Clock,
-    ) -> Self {
+    pub(crate) fn new(endpoint: Endpoint<S>, machine: Machine<S>, router: Router<S>) -> Self {
         Self {
-            node,
-            raft,
+            node: endpoint.node,
+            raft: endpoint.raft.clone(),
             machine,
-            clock,
+            endpoint,
+            router,
         }
     }
 
@@ -113,54 +113,95 @@ impl<S: StateMachine> RaftLog<S> {
         true
     }
 
-    async fn write(&self, kind: EntryKind) -> Result<Outcome, ProposeError> {
-        let proposal = Proposal {
-            consensus_time: (self.clock)(),
-            kind,
-        };
+    /// The primary this member knows of, if any.
+    fn known_primary(&self) -> Option<u64> {
+        self.raft.metrics().borrow_watched().current_leader
+    }
+
+    /// Runs `attempt` on the primary: here when this member is the primary,
+    /// otherwise on the primary it knows, through the network. Tries again
+    /// while no primary can take the request, for up to [`SETTLE`]. When a
+    /// forwarded request gets no answer, `lost` says what to return, or
+    /// `None` to try again.
+    async fn on_primary<T, E, F>(
+        &self,
+        attempt: impl Fn(Endpoint<S>) -> F,
+        rejected: impl Fn(String) -> E,
+        lost: impl Fn() -> Option<E>,
+    ) -> Result<T, E>
+    where
+        F: std::future::Future<Output = Result<T, Attempt<E>>>,
+    {
         let deadline = Instant::now() + SETTLE;
         loop {
-            if !self.raft.is_leader() {
-                return Err(ProposeError::Rejected(NOT_PRIMARY.into()));
-            }
-            let write = self.raft.client_write(proposal.clone());
-            let Ok(result) = tokio::time::timeout(QUORUM_TIMEOUT, write).await else {
-                return Err(ProposeError::UnknownOutcome);
-            };
-            match result {
-                Ok(response) => return Ok(response.data),
-                // Refused before an entry was appended: the proposal was
-                // definitely not committed, so trying again is safe.
-                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(refusal))) => {
-                    if Instant::now() >= deadline {
-                        return Err(ProposeError::Rejected(format!("{NOT_PRIMARY}: {refusal}")));
+            let refusal = match self.known_primary() {
+                Some(primary) if primary == self.node => {
+                    match attempt(self.endpoint.clone()).await {
+                        Ok(answer) => return Ok(answer),
+                        Err(Attempt::Failed(error)) => return Err(error),
+                        Err(Attempt::NotPrimary(refusal)) => refusal,
                     }
-                    tokio::time::sleep(RETRY_INTERVAL).await;
                 }
-                // The entry was appended and then discarded, or the member
-                // stopped: the entry may still be committed.
-                Err(_) => return Err(ProposeError::UnknownOutcome),
+                Some(primary) => {
+                    match self.router.forward(self.node, primary, &attempt).await {
+                        Ok(Ok(answer)) => return Ok(answer),
+                        Ok(Err(Attempt::Failed(error))) => return Err(error),
+                        Ok(Err(Attempt::NotPrimary(refusal))) => refusal,
+                        // The primary could not be reached: nothing was
+                        // written, so try again, maybe with a new primary.
+                        Err(Undelivered::Refused(reason)) => reason,
+                        // The request may or may not have reached the
+                        // primary: only the caller can tell what that means.
+                        Err(Undelivered::Lost(reason)) => match lost() {
+                            Some(error) => return Err(error),
+                            None => reason,
+                        },
+                    }
+                }
+                None => NO_PRIMARY.to_string(),
+            };
+            if Instant::now() >= deadline {
+                return Err(rejected(refusal));
             }
+            tokio::time::sleep(RETRY_INTERVAL).await;
         }
     }
 
-    async fn ensure_linearizable(&self) -> Result<(), ReadError> {
-        let deadline = Instant::now() + SETTLE;
-        loop {
-            if !self.raft.is_leader() {
-                return Err(ReadError::Rejected(NOT_PRIMARY.into()));
-            }
-            let confirm = self.raft.ensure_linearizable(ReadPolicy::ReadIndex);
-            let Ok(result) = tokio::time::timeout(QUORUM_TIMEOUT, confirm).await else {
-                return Err(ReadError::Rejected("no quorum confirmed the read".into()));
-            };
-            match result {
-                Ok(_) => return Ok(()),
-                Err(_) if Instant::now() < deadline && self.raft.is_leader() => {
-                    tokio::time::sleep(RETRY_INTERVAL).await;
-                }
-                Err(error) => return Err(ReadError::Rejected(error.to_string())),
-            }
+    async fn write(&self, kind: EntryKind) -> Result<Outcome, ProposeError> {
+        self.on_primary(
+            |primary| {
+                let kind = kind.clone();
+                async move { primary.write(kind).await }
+            },
+            ProposeError::Rejected,
+            || Some(ProposeError::UnknownOutcome),
+        )
+        .await
+    }
+
+    /// Waits until this replica has applied everything the primary had
+    /// committed when a quorum confirmed it, so that a read here is
+    /// linearizable.
+    async fn catch_up(&self) -> Result<(), ReadError> {
+        let index: ReadIndex = self
+            .on_primary(
+                |primary| async move { primary.read_index().await },
+                ReadError::Rejected,
+                // Asking for a read index changes nothing: ask again.
+                || None,
+            )
+            .await?;
+        let linearizer =
+            Linearizer::<TypeConfig>::new(index.primary, index.noop, index.committed, None);
+        match linearizer
+            .try_await_ready(&self.raft, Some(QUORUM_TIMEOUT))
+            .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(ReadError::Rejected(
+                "this member did not catch up with the primary in time".into(),
+            )),
+            Err(fatal) => Err(ReadError::Rejected(fatal.to_string())),
         }
     }
 }
@@ -185,7 +226,7 @@ impl<S: StateMachine> Log for RaftLog<S> {
     }
 
     async fn read(&self, query: Vec<u8>) -> Result<Vec<u8>, ReadError> {
-        self.ensure_linearizable().await?;
+        self.catch_up().await?;
         Ok(self.machine.query(&query))
     }
 

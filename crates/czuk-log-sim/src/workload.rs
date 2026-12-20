@@ -28,6 +28,9 @@ pub(crate) struct Pending {
     pub(crate) session: SessionId,
     pub(crate) request: RequestNumber,
     pub(crate) command: Vec<u8>,
+    /// Whether an earlier attempt ended with an unknown outcome, so the
+    /// command may already be committed.
+    pub(crate) uncertain: bool,
 }
 
 /// A simulated client: one session at a time, one request in flight.
@@ -67,5 +70,7 @@ pub(crate) struct Observations {
     pub(crate) acknowledged: Vec<(Vec<u8>, Position)>,
     /// Commands whose outcome stayed unknown because their session ended.
     pub(crate) abandoned: Vec<Vec<u8>>,
+    /// Commands refused with a definite `Rejected`, never retried.
+    pub(crate) rejected: Vec<Vec<u8>>,
     pub(crate) reads: Vec<ObservedRead>,
 }
