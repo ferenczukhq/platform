@@ -9,9 +9,9 @@ use crate::format::{
 };
 use crate::replica::{Outcome, Replica, system_clock};
 use crate::{
-    Committed, ConsensusTime, Epoch, Log, MembershipError, NodeId, Position, ProposeError,
-    ReadError, RequestNumber, RestoreError, Role, SessionId, SessionPolicy, StateMachine,
-    StateMachineVersion, Status,
+    Committed, ConsensusTime, Epoch, Log, MemberRole, MembershipError, NodeId, Position,
+    ProposeError, ReadError, RequestNumber, RestoreError, Role, SessionId, SessionPolicy,
+    StateMachine, StateMachineVersion, Status,
 };
 
 const NODE: NodeId = NodeId::new(1);
@@ -316,6 +316,7 @@ impl<S: StateMachine> Log for MemoryLog<S> {
             inner.replica.applied(),
             inner.replica.version(),
         )
+        .with_members(vec![(NODE, MemberRole::Voter)])
     }
 }
 
@@ -590,6 +591,7 @@ mod tests {
         assert_eq!(status.committed, Position::new(2));
         assert_eq!(status.applied, Position::new(2));
         assert_eq!(status.state_machine_version, StateMachineVersion::new(1));
+        assert_eq!(status.members, vec![(NodeId::new(1), MemberRole::Voter)]);
     }
 
     #[test]

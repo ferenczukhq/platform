@@ -1,5 +1,6 @@
 //! [`RaftLog`], the implementation of the `czuk-log` contract on openraft.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use tokio::time::Instant;
 use czuk_log::format::EntryKind;
 use czuk_log::replica::Outcome;
 use czuk_log::{
-    Committed, Epoch, Log, MembershipError, NodeId, Position, ProposeError, ReadError,
+    Committed, Epoch, Log, MemberRole, MembershipError, NodeId, Position, ProposeError, ReadError,
     RequestNumber, Role, SessionId, StateMachine, StateMachineVersion, Status,
 };
 use openraft::async_runtime::watch::WatchReceiver;
@@ -17,11 +18,10 @@ use openraft::{Raft, ServerState};
 
 use crate::config::TypeConfig;
 use crate::machine::Machine;
-use crate::primary::{Attempt, Endpoint, QUORUM_TIMEOUT, ReadIndex};
+use crate::primary::{Attempt, Endpoint, MembershipChange, QUORUM_TIMEOUT, ReadIndex};
 use crate::transport::{Reply, Transport, Undelivered};
 
 const NO_PRIMARY: &str = "no primary is known";
-const NO_MEMBERSHIP: &str = "membership changes are not implemented yet";
 
 /// How long a member keeps trying to reach a primary for a request that
 /// nothing has written yet: while an election runs, or while a new
@@ -58,7 +58,12 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(10);
 ///   waits until it has applied up to that index, and answers from its own
 ///   state. A read that cannot get a read index, or that the member cannot
 ///   catch up with within five seconds, is rejected.
-/// - Membership operations and [`Log::transfer_primary`] are rejected.
+/// - Membership changes and [`Log::transfer_primary`] go through the
+///   primary too, and succeed without change when already in force, so a
+///   retry after [`MembershipError::UnknownOutcome`] is safe (ADR-0013).
+///   [`Log::add_follower`] first checks that the new member can be reached
+///   and speaks this cluster's protocol; [`Log::promote`] waits, for up to
+///   five seconds, for the follower to catch up with the log.
 /// - Replicas keep their log and snapshots in memory. They talk to each
 ///   other over gRPC (see [`GrpcNode`](crate::grpc::GrpcNode)) or in process
 ///   (see [`LocalCluster`](crate::LocalCluster)).
@@ -157,7 +162,9 @@ impl<S: StateMachine> RaftLog<S> {
                         Ok(Err(Attempt::NotPrimary(refusal))) => refusal,
                         // The primary could not be reached: nothing was
                         // written, so try again, maybe with a new primary.
-                        Err(Undelivered::Refused(reason)) => reason,
+                        Err(Undelivered::Refused(reason) | Undelivered::Incompatible(reason)) => {
+                            reason
+                        }
                         // The request may or may not have reached the
                         // primary: only the caller can tell what that means.
                         Err(Undelivered::Lost(reason)) => match lost() {
@@ -204,6 +211,31 @@ impl<S: StateMachine> RaftLog<S> {
             || Some(ProposeError::UnknownOutcome),
         )
         .await
+    }
+
+    /// Applies a membership change through the primary (ADR-0013).
+    async fn change(&self, change: MembershipChange) -> Result<(), MembershipError> {
+        self.on_primary(
+            |primary| {
+                let change = change.clone();
+                async move { primary.change(change).await }
+            },
+            |transport, primary| transport.forward_membership(self.node, primary, change.clone()),
+            MembershipError::Rejected,
+            || Some(MembershipError::UnknownOutcome),
+        )
+        .await
+    }
+
+    /// The address of `node` in the membership this member knows.
+    fn address_of(&self, node: u64) -> Option<String> {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_node(&node)
+            .map(|member| member.addr.clone())
     }
 
     /// Waits until this replica has applied everything the primary had
@@ -258,20 +290,37 @@ impl<S: StateMachine> Log for RaftLog<S> {
         Ok(self.machine.query(&query))
     }
 
-    async fn add_follower(&self, _node: NodeId, _address: String) -> Result<(), MembershipError> {
-        Err(MembershipError::Rejected(NO_MEMBERSHIP.into()))
+    async fn add_follower(&self, node: NodeId, address: String) -> Result<(), MembershipError> {
+        let (node, known) = (node.get(), self.address_of(node.get()));
+        // A retry of a change already in force needs no new check.
+        if known.as_deref() != Some(address.as_str()) {
+            match self.transport.probe(self.node, node, address.clone()).await {
+                Ok(()) => {}
+                Err(Undelivered::Incompatible(detail)) => {
+                    return Err(MembershipError::IncompatibleVersion(detail));
+                }
+                Err(unreachable) => {
+                    return Err(MembershipError::Rejected(format!(
+                        "cannot reach node {node} at {address}: {unreachable}"
+                    )));
+                }
+            }
+        }
+        self.change(MembershipChange::AddFollower { node, address })
+            .await
     }
 
-    async fn promote(&self, _node: NodeId) -> Result<(), MembershipError> {
-        Err(MembershipError::Rejected(NO_MEMBERSHIP.into()))
+    async fn promote(&self, node: NodeId) -> Result<(), MembershipError> {
+        self.change(MembershipChange::Promote(node.get())).await
     }
 
-    async fn remove(&self, _node: NodeId) -> Result<(), MembershipError> {
-        Err(MembershipError::Rejected(NO_MEMBERSHIP.into()))
+    async fn remove(&self, node: NodeId) -> Result<(), MembershipError> {
+        self.change(MembershipChange::Remove(node.get())).await
     }
 
-    async fn transfer_primary(&self, _to: NodeId) -> Result<(), MembershipError> {
-        Err(MembershipError::Rejected(NO_MEMBERSHIP.into()))
+    async fn transfer_primary(&self, to: NodeId) -> Result<(), MembershipError> {
+        self.change(MembershipChange::TransferPrimary(to.get()))
+            .await
     }
 
     async fn propose_upgrade(
@@ -291,6 +340,19 @@ impl<S: StateMachine> Log for RaftLog<S> {
             ServerState::Learner => Role::Follower,
             _ => Role::Unavailable,
         };
+        let membership = metrics.membership_config.membership();
+        let voters: BTreeSet<u64> = membership.voter_ids().collect();
+        let members = membership
+            .nodes()
+            .map(|(node, _)| {
+                let role = if voters.contains(node) {
+                    MemberRole::Voter
+                } else {
+                    MemberRole::Follower
+                };
+                (NodeId::new(*node), role)
+            })
+            .collect();
         let applied = self.machine.applied();
         let committed = metrics
             .local_committed
@@ -304,6 +366,7 @@ impl<S: StateMachine> Log for RaftLog<S> {
             applied,
             self.machine.version(),
         )
+        .with_members(members)
     }
 }
 

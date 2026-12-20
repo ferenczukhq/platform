@@ -16,8 +16,10 @@
 //! in one process, as a [`LocalCluster`] with an in-process network that
 //! injects faults for tests and simulations. Every member serves every
 //! request: members forward writes to the primary and serve linearizable
-//! reads themselves (ADR-0012). Storage is kept in memory, with majority
-//! quorums; durable storage and membership changes are not implemented yet.
+//! reads themselves (ADR-0012). Members join, are promoted, leave and hand
+//! over the primary role while the cluster serves (ADR-0013). Storage is
+//! kept in memory, with majority quorums; durable storage is not
+//! implemented yet.
 //!
 //! openraft runs on tokio, with a watch channel that wakes waiting tasks in
 //! a fixed order. With [`LocalClusterBuilder::deterministic`], on a
@@ -37,7 +39,7 @@ mod router;
 mod runtime;
 mod transport;
 
-pub use cluster::{ClusterError, LocalCluster, LocalClusterBuilder};
+pub use cluster::{ClusterError, LocalCluster, LocalClusterBuilder, local_address};
 pub use config::{Proposal, TypeConfig};
 pub use raft_log::RaftLog;
 pub use router::NetworkFaults;

@@ -5,8 +5,10 @@ use czuk_log::format::FORMAT_VERSION;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::convert::{
-    Malformed, append_request_from, append_result_to, entry_kind_from, read_answer_to,
-    snapshot_meta_from, snapshot_response_to, vote_request_from, vote_response_to, write_answer_to,
+    Malformed, append_request_from, append_result_to, entry_kind_from, membership_answer_to,
+    membership_change_from, read_answer_to, snapshot_meta_from, snapshot_response_to,
+    transfer_request_from, transfer_response_to, vote_request_from, vote_response_to,
+    write_answer_to,
 };
 use super::tls::names_node;
 use super::{CLUSTER_HEADER, NODE_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION};
@@ -182,5 +184,30 @@ impl<S: StateMachine> Replica for ReplicaService<S> {
         self.authorize(&request)?;
         let answer = self.endpoint.read_index().await;
         Ok(Response::new(read_answer_to(&answer)))
+    }
+
+    async fn transfer_leader(
+        &self,
+        request: Request<proto::TransferLeaderRequest>,
+    ) -> Result<Response<proto::TransferLeaderResponse>, Status> {
+        self.authorize(&request)?;
+        let rpc = transfer_request_from(request.get_ref()).map_err(malformed)?;
+        let response = self
+            .endpoint
+            .raft
+            .handle_transfer_leader(rpc)
+            .await
+            .map_err(stopped)?;
+        Ok(Response::new(transfer_response_to(&response)))
+    }
+
+    async fn forward_membership(
+        &self,
+        request: Request<proto::MembershipRequest>,
+    ) -> Result<Response<proto::MembershipResponse>, Status> {
+        self.authorize(&request)?;
+        let change = membership_change_from(request.get_ref()).map_err(malformed)?;
+        let answer = self.endpoint.change(change).await;
+        Ok(Response::new(membership_answer_to(&answer)))
     }
 }

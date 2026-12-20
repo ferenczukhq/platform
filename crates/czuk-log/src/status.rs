@@ -17,6 +17,16 @@ pub enum Role {
     Unavailable,
 }
 
+/// Whether a member of the cluster votes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum MemberRole {
+    /// Votes in elections and counts towards quorums.
+    Voter,
+    /// Receives the log but does not vote.
+    Follower,
+}
+
 /// Snapshot of a member's state, returned by
 /// [`Log::status`](crate::Log::status).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +46,10 @@ pub struct Status {
     pub applied: Position,
     /// State machine version in force at the applied position.
     pub state_machine_version: StateMachineVersion,
+    /// Members of the cluster as this member sees them, in node order: the
+    /// membership in force at the last membership change this member
+    /// knows of. Empty if this member does not know the membership.
+    pub members: Vec<(NodeId, MemberRole)>,
 }
 
 impl Status {
@@ -57,6 +71,15 @@ impl Status {
             committed,
             applied,
             state_machine_version,
+            members: Vec::new(),
         }
+    }
+
+    /// The same status with `members` as the cluster's members. Used by
+    /// implementations of [`Log`](crate::Log).
+    #[must_use]
+    pub fn with_members(mut self, members: Vec<(NodeId, MemberRole)>) -> Self {
+        self.members = members;
+        self
     }
 }

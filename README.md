@@ -17,7 +17,7 @@ checks the guarantees of that implementation under injected faults.
 | Crate | Description | Status |
 |---|---|---|
 | [`czuk-log`](crates/czuk-log) | Replicated, consensus-based log embedded in each product: the contract, the storage format and the in-memory reference implementation | Contract defined; in-memory reference implementation |
-| [`czuk-log-raft`](crates/czuk-log-raft) | Implementation of the `czuk-log` contract on openraft | Replication between members over gRPC with mutual TLS, or in one process for tests; every member serves requests; no durable storage yet |
+| [`czuk-log-raft`](crates/czuk-log-raft) | Implementation of the `czuk-log` contract on openraft | Replication between members over gRPC with mutual TLS, or in one process for tests; every member serves requests; membership changes and primary transfer; no durable storage yet |
 | [`czuk-log-conformance`](crates/czuk-log-conformance) | Conformance test suite for implementations of the `czuk-log` contract | Version 0: behaviour without faults, through one member |
 | [`czuk-log-sim`](crates/czuk-log-sim) | Deterministic simulation of `czuk-log-raft` clusters under injected faults | Crashes, partitions, lost and delayed messages and clock skew in one process; reproducible from a seed |
 

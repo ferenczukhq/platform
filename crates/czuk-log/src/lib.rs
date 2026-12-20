@@ -53,7 +53,7 @@ pub use log::{Committed, Log};
 pub use memory::{MemoryLog, MemoryLogBuilder};
 pub use session::SessionPolicy;
 pub use state_machine::{ApplyContext, StateMachine};
-pub use status::{Role, Status};
+pub use status::{MemberRole, Role, Status};
 pub use types::{
     ConsensusTime, Epoch, NodeId, Position, RequestNumber, SessionId, StateMachineVersion,
 };

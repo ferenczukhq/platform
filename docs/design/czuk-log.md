@@ -121,12 +121,14 @@ struct ApplyContext {
 |---|---|
 | `propose(session, request_number, command)` | Returns only after the command is committed by quorum **and** applied, with the state machine's response. Can be called on any member. |
 | `read(query)` | Linearizable read, served by any member. |
-| `add_follower(node)` | Adds a member that receives the log but does not vote. |
-| `promote(node)` | Turns a follower into a voter. |
-| `remove(node)` | Removes a member. |
+| `add_follower(node, address)` | Adds a member that receives the log but does not vote, after checking that it can be reached and speaks the cluster's protocol. |
+| `promote(node)` | Turns a follower into a voter, once it has caught up with the log. |
+| `remove(node)` | Removes a member; a primary removing itself hands its role over first. |
 | `transfer_primary(node)` | Moves the primary role, for maintenance and rolling upgrades. |
 | `propose_upgrade(version)` | Records in the log the position at which every replica switches to a new state machine version. |
-| `status()` | Role, epoch, committed position, applied position and health, for monitoring. |
+| `status()` | Role, epoch, committed position, applied position, members and health, for monitoring. |
+
+Membership changes can be sent to any member, and a change already in force succeeds again without change, so a retry after *unknown outcome* is safe (ADR-0013).
 
 ### 6.3 Commands are opaque bytes
 
@@ -224,7 +226,8 @@ G5 is delivered today at the level of detection and fail-stop: a replica that de
 | Network partition | Only the side with a quorum makes progress. |
 | Primary cut off from the others | Writes it has not committed return *unknown outcome* and reads are rejected after five seconds; the side with a quorum elects a new primary. |
 | Corrupted entry on one replica | The replica detects it, stops serving and is rebuilt from healthy replicas. |
-| Incompatible peer | The connection is refused. |
+| Incompatible peer | The connection is refused; a member that would be incompatible is refused before it joins. |
+| Change of members during failures | A change either takes effect or not; its outcome may be unknown, and repeating it is safe. A follower that cannot catch up is not promoted. |
 | Product bug in a new version | Not activated until `propose_upgrade`; until then the old rules apply on every replica. |
 
 ## 14. Open questions

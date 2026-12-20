@@ -6,9 +6,9 @@ use std::pin::Pin;
 
 use czuk_log::format::EntryKind;
 use czuk_log::replica::Outcome;
-use czuk_log::{ProposeError, ReadError};
+use czuk_log::{MembershipError, ProposeError, ReadError};
 
-use crate::primary::{Attempt, ReadIndex};
+use crate::primary::{Attempt, MembershipChange, ReadIndex};
 
 /// Why a message got no answer.
 #[derive(Debug)]
@@ -16,6 +16,9 @@ pub(crate) enum Undelivered {
     /// The receiver could not be reached at all (isolated, down, or it
     /// refused the connection): the message definitely did not arrive.
     Refused(String),
+    /// The receiver speaks another protocol or format version, or belongs
+    /// to another cluster: the message definitely did not arrive.
+    Incompatible(String),
     /// The message or its answer was lost on the way: the receiver may or
     /// may not have handled it.
     Lost(String),
@@ -24,7 +27,9 @@ pub(crate) enum Undelivered {
 impl std::fmt::Display for Undelivered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(reason) | Self::Lost(reason) => f.write_str(reason),
+            Self::Refused(reason) | Self::Incompatible(reason) | Self::Lost(reason) => {
+                f.write_str(reason)
+            }
         }
     }
 }
@@ -45,4 +50,16 @@ pub(crate) trait Transport: Send + Sync + 'static {
 
     /// Asks `target` for a read index as primary.
     fn read_index(&self, source: u64, target: u64) -> Reply<Result<ReadIndex, Attempt<ReadError>>>;
+
+    /// Asks `target` to apply a membership change as primary.
+    fn forward_membership(
+        &self,
+        source: u64,
+        target: u64,
+        change: MembershipChange,
+    ) -> Reply<Result<(), Attempt<MembershipError>>>;
+
+    /// Checks that member `target` can be reached at `address` and speaks
+    /// this cluster's protocol, before it joins.
+    fn probe(&self, source: u64, target: u64, address: String) -> Reply<()>;
 }

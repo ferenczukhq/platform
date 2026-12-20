@@ -5,12 +5,12 @@
 use czuk_log::format::{EntryKind, EntryRecord, FormatError, MembershipRecord, NodeAddress};
 use czuk_log::replica::Outcome;
 use czuk_log::{
-    Committed, ConsensusTime, Epoch, NodeId, Position, ProposeError, ReadError, RequestNumber,
-    SessionId, StateMachineVersion,
+    Committed, ConsensusTime, Epoch, MembershipError, NodeId, Position, ProposeError, ReadError,
+    RequestNumber, SessionId, StateMachineVersion,
 };
 use openraft::raft::{
-    AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, VoteRequest,
-    VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse,
+    TransferLeaderError, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::vote::leader_id_std::LeaderId;
 
@@ -18,7 +18,7 @@ use crate::config::{
     LogId, SnapshotMeta, StoredMembership, TypeConfig, from_membership_record, from_record, log_id,
     to_membership_record, to_record,
 };
-use crate::primary::{Attempt, ReadIndex};
+use crate::primary::{Attempt, MembershipChange, ReadIndex};
 use crate::proto;
 
 type Vote = <TypeConfig as openraft::RaftTypeConfig>::Vote;
@@ -448,6 +448,141 @@ pub(crate) fn read_answer_from(
     )
 }
 
+pub(crate) fn transfer_request_to(
+    request: &TransferLeaderRequest<TypeConfig>,
+) -> proto::TransferLeaderRequest {
+    proto::TransferLeaderRequest {
+        from_leader: Some(vote_to(request.from_leader())),
+        to: *request.to_node_id(),
+        last_log_id: opt_log_id_to(request.last_log_id()),
+    }
+}
+
+pub(crate) fn transfer_request_from(
+    request: &proto::TransferLeaderRequest,
+) -> Result<TransferLeaderRequest<TypeConfig>, Malformed> {
+    Ok(TransferLeaderRequest::new(
+        vote_from(request.from_leader.as_ref())?,
+        request.to,
+        opt_log_id_from(request.last_log_id.as_ref()),
+    ))
+}
+
+pub(crate) fn transfer_response_to(
+    response: &TransferLeaderResponse<TypeConfig>,
+) -> proto::TransferLeaderResponse {
+    use proto::transfer_leader_response::Result as Answer;
+    let result = match response {
+        Ok(()) => Answer::Accepted(proto::Empty {}),
+        Err(TransferLeaderError::VoteChanged { expected, actual }) => {
+            Answer::VoteChanged(proto::VoteMismatch {
+                expected: Some(vote_to(expected)),
+                actual: Some(vote_to(actual)),
+            })
+        }
+        Err(TransferLeaderError::LogNotFlushed { expected, actual }) => {
+            Answer::LogNotFlushed(proto::LogMismatch {
+                expected: opt_log_id_to(expected.as_ref()),
+                actual: opt_log_id_to(actual.as_ref()),
+            })
+        }
+    };
+    proto::TransferLeaderResponse {
+        result: Some(result),
+    }
+}
+
+pub(crate) fn transfer_response_from(
+    response: &proto::TransferLeaderResponse,
+) -> Result<TransferLeaderResponse<TypeConfig>, Malformed> {
+    use proto::transfer_leader_response::Result as Answer;
+    Ok(
+        match response.result.as_ref().ok_or_else(|| missing("result"))? {
+            Answer::Accepted(_) => Ok(()),
+            Answer::VoteChanged(mismatch) => Err(TransferLeaderError::VoteChanged {
+                expected: vote_from(mismatch.expected.as_ref())?,
+                actual: vote_from(mismatch.actual.as_ref())?,
+            }),
+            Answer::LogNotFlushed(mismatch) => Err(TransferLeaderError::LogNotFlushed {
+                expected: opt_log_id_from(mismatch.expected.as_ref()),
+                actual: opt_log_id_from(mismatch.actual.as_ref()),
+            }),
+        },
+    )
+}
+
+pub(crate) fn membership_change_to(change: &MembershipChange) -> proto::MembershipRequest {
+    use proto::membership_request::Change;
+    let change = match change {
+        MembershipChange::AddFollower { node, address } => {
+            Change::AddFollower(proto::AddFollower {
+                node: *node,
+                address: address.clone(),
+            })
+        }
+        MembershipChange::Promote(node) => Change::Promote(*node),
+        MembershipChange::Remove(node) => Change::Remove(*node),
+        MembershipChange::TransferPrimary(node) => Change::TransferPrimary(*node),
+    };
+    proto::MembershipRequest {
+        change: Some(change),
+    }
+}
+
+pub(crate) fn membership_change_from(
+    request: &proto::MembershipRequest,
+) -> Result<MembershipChange, Malformed> {
+    use proto::membership_request::Change;
+    Ok(
+        match request.change.as_ref().ok_or_else(|| missing("change"))? {
+            Change::AddFollower(add) => MembershipChange::AddFollower {
+                node: add.node,
+                address: add.address.clone(),
+            },
+            Change::Promote(node) => MembershipChange::Promote(*node),
+            Change::Remove(node) => MembershipChange::Remove(*node),
+            Change::TransferPrimary(node) => MembershipChange::TransferPrimary(*node),
+        },
+    )
+}
+
+pub(crate) fn membership_answer_to(
+    answer: &Result<(), Attempt<MembershipError>>,
+) -> proto::MembershipResponse {
+    use proto::membership_response::Result as Answer;
+    let result = match answer {
+        Ok(()) => Answer::Done(proto::Empty {}),
+        Err(Attempt::NotPrimary(reason)) => Answer::NotPrimary(reason.clone()),
+        Err(Attempt::Failed(MembershipError::Rejected(reason))) => Answer::Rejected(reason.clone()),
+        Err(Attempt::Failed(MembershipError::IncompatibleVersion(detail))) => {
+            Answer::IncompatibleVersion(detail.clone())
+        }
+        Err(Attempt::Failed(_)) => Answer::UnknownOutcome(proto::Empty {}),
+    };
+    proto::MembershipResponse {
+        result: Some(result),
+    }
+}
+
+pub(crate) fn membership_answer_from(
+    response: &proto::MembershipResponse,
+) -> Result<Result<(), Attempt<MembershipError>>, Malformed> {
+    use proto::membership_response::Result as Answer;
+    Ok(
+        match response.result.as_ref().ok_or_else(|| missing("result"))? {
+            Answer::Done(_) => Ok(()),
+            Answer::NotPrimary(reason) => Err(Attempt::NotPrimary(reason.clone())),
+            Answer::Rejected(reason) => {
+                Err(Attempt::Failed(MembershipError::Rejected(reason.clone())))
+            }
+            Answer::UnknownOutcome(_) => Err(Attempt::Failed(MembershipError::UnknownOutcome)),
+            Answer::IncompatibleVersion(detail) => Err(Attempt::Failed(
+                MembershipError::IncompatibleVersion(detail.clone()),
+            )),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -659,5 +794,61 @@ mod tests {
         let middle = wire.entries[0].len() / 2;
         wire.entries[0][middle] ^= 1;
         assert!(append_request_from(wire).is_err());
+    }
+
+    #[test]
+    fn transfers_and_membership_changes_round_trip() {
+        let request = TransferLeaderRequest::new(vote(3, 1, true), 2, Some(id(3, 30)));
+        let back = transfer_request_from(&transfer_request_to(&request)).unwrap();
+        assert_eq!(back.from_leader(), request.from_leader());
+        assert_eq!(back.to_node_id(), request.to_node_id());
+        assert_eq!(back.last_log_id(), request.last_log_id());
+
+        let responses: Vec<TransferLeaderResponse<TypeConfig>> = vec![
+            Ok(()),
+            Err(TransferLeaderError::VoteChanged {
+                expected: vote(3, 1, true),
+                actual: vote(4, 2, false),
+            }),
+            Err(TransferLeaderError::LogNotFlushed {
+                expected: Some(id(3, 30)),
+                actual: None,
+            }),
+        ];
+        for response in responses {
+            assert_eq!(
+                transfer_response_from(&transfer_response_to(&response)).unwrap(),
+                response
+            );
+        }
+
+        for change in [
+            MembershipChange::AddFollower {
+                node: 4,
+                address: "10.0.0.4:7000".into(),
+            },
+            MembershipChange::Promote(4),
+            MembershipChange::Remove(2),
+            MembershipChange::TransferPrimary(3),
+        ] {
+            assert_eq!(
+                membership_change_from(&membership_change_to(&change)).unwrap(),
+                change
+            );
+        }
+
+        let answers: Vec<Result<(), Attempt<MembershipError>>> = vec![
+            Ok(()),
+            Err(Attempt::NotPrimary("no".into())),
+            Err(Attempt::Failed(MembershipError::Rejected("busy".into()))),
+            Err(Attempt::Failed(MembershipError::UnknownOutcome)),
+            Err(Attempt::Failed(MembershipError::IncompatibleVersion(
+                "v2".into(),
+            ))),
+        ];
+        for answer in answers {
+            let back = membership_answer_from(&membership_answer_to(&answer)).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{answer:?}"));
+        }
     }
 }

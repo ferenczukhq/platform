@@ -137,3 +137,90 @@ fn a_member_with_an_empty_log_catches_up_from_a_snapshot() {
         }
     });
 }
+
+#[test]
+fn members_join_take_over_and_leave_over_the_network() {
+    runtime().block_on(async {
+        let authority = Authority::new();
+        let start = |node: u64, cluster: &'static str| {
+            GrpcNode::builder(NodeId::new(node), Probe::new())
+                .cluster(cluster)
+                .listener(grpc_support::listener())
+                // Certificates always name the test cluster: a member that
+                // is configured for another cluster fails the handshake.
+                .tls(authority.member(CLUSTER, node))
+                .start()
+        };
+        let mut nodes = Vec::new();
+        for node in 1..=3 {
+            nodes.push(start(node, CLUSTER).await.unwrap());
+        }
+        let members: Vec<(NodeId, String)> = nodes
+            .iter()
+            .map(|node| (node.log().node(), node.local_addr().to_string()))
+            .collect();
+        nodes[0].initialize(members).await.unwrap();
+        let old = primary(&nodes).await;
+        let follower = nodes
+            .iter()
+            .map(|node| node.log().clone())
+            .find(|log| log.node() != old.node())
+            .unwrap();
+        let session = follower.open_session().await.unwrap();
+        follower
+            .propose(session, RequestNumber::new(1), vec![1])
+            .await
+            .unwrap();
+
+        // A fourth member joins through a follower, takes over as
+        // primary, and the old primary leaves.
+        let fourth = start(4, CLUSTER).await.unwrap();
+        let address = fourth.local_addr().to_string();
+        follower
+            .add_follower(NodeId::new(4), address)
+            .await
+            .unwrap();
+        follower.promote(NodeId::new(4)).await.unwrap();
+        follower.transfer_primary(NodeId::new(4)).await.unwrap();
+        assert_eq!(fourth.log().status().role, czuk_log::Role::Primary);
+        fourth.log().remove(old.node()).await.unwrap();
+        let last = fourth
+            .log()
+            .propose(session, RequestNumber::new(2), vec![2])
+            .await
+            .unwrap()
+            .position;
+        assert!(follower.wait_applied(last, WAIT).await);
+        assert_eq!(commands(&follower), vec![vec![1], vec![2]]);
+        let members: Vec<NodeId> = fourth
+            .log()
+            .status()
+            .members
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect();
+        assert_eq!(members.len(), 3);
+        assert!(!members.contains(&old.node()));
+
+        // A member of another cluster is refused before it joins.
+        let stranger = start(5, "other").await.unwrap();
+        let joined = fourth
+            .log()
+            .add_follower(NodeId::new(5), stranger.local_addr().to_string())
+            .await;
+        assert!(
+            matches!(
+                joined,
+                Err(czuk_log::MembershipError::IncompatibleVersion(_))
+            ),
+            "{joined:?}"
+        );
+        assert_eq!(fourth.log().status().members.len(), 3);
+
+        stranger.shutdown().await.unwrap();
+        fourth.shutdown().await.unwrap();
+        for node in nodes {
+            node.shutdown().await.unwrap();
+        }
+    });
+}

@@ -52,6 +52,9 @@ pub struct LocalCluster<S: StateMachine> {
     members: BTreeMap<u64, Member<S>>,
     session_policy: SessionPolicy,
     clock: NodeClock,
+    /// Configuration of members added later.
+    base: Config,
+    deterministic: bool,
 }
 
 /// One member: its storage, its configuration and, unless it crashed, its
@@ -158,6 +161,8 @@ impl LocalClusterBuilder {
             members: BTreeMap::new(),
             session_policy: self.session_policy,
             clock: self.clock,
+            base: base.clone(),
+            deterministic: self.seed.is_some(),
         };
         for node in 1..=self.size {
             let mut config = base.clone();
@@ -182,7 +187,7 @@ impl LocalClusterBuilder {
         }
 
         let nodes: BTreeMap<u64, BasicNode> = (1..=self.size)
-            .map(|node| (node, BasicNode::new(format!("local-{node}"))))
+            .map(|node| (node, BasicNode::new(local_address(NodeId::new(node)))))
             .collect();
         let first = cluster
             .member(NodeId::new(1))
@@ -194,6 +199,13 @@ impl LocalClusterBuilder {
             .ok_or_else(|| cluster_error("no primary was elected"))?;
         Ok(cluster)
     }
+}
+
+/// The address of a member of a [`LocalCluster`], for
+/// [`Log::add_follower`](czuk_log::Log::add_follower). Members of a local
+/// cluster reach each other in process, so the address only names them.
+pub fn local_address(node: NodeId) -> String {
+    format!("local-{node}")
 }
 
 /// One fixed election timeout per member, in milliseconds: at least 40 ms
@@ -352,6 +364,40 @@ impl<S: StateMachine> LocalCluster<S> {
         if let Some(member) = self.members.get_mut(&node.get()) {
             member.running = Some(running);
         }
+        Ok(())
+    }
+
+    /// Starts member `node` with an empty log, outside the cluster, so that
+    /// it can join with [`Log::add_follower`](czuk_log::Log::add_follower)
+    /// at [`local_address`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError`] if `node` already exists.
+    pub async fn add_member(&mut self, node: NodeId, state_machine: S) -> Result<(), ClusterError> {
+        if self.members.contains_key(&node.get()) {
+            return Err(cluster_error(format!("node {node} already exists")));
+        }
+        let mut config = self.base.clone();
+        if self.deterministic {
+            // A timeout slot of its own, after those of the first members.
+            let timeout = 150 + 40 * node.get().saturating_sub(1);
+            config.election_timeout_min = timeout;
+            config.election_timeout_max = timeout + 1;
+        }
+        let config = Arc::new(config.validate().map_err(cluster_error)?);
+        let disk = Disk::default();
+        let running = self
+            .launch(node.get(), &disk, &config, state_machine)
+            .await?;
+        self.members.insert(
+            node.get(),
+            Member {
+                disk,
+                config,
+                running: Some(running),
+            },
+        );
         Ok(())
     }
 

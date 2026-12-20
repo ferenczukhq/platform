@@ -18,6 +18,10 @@ service Replica {
   rpc ForwardWrite(ForwardWriteRequest) returns (ForwardWriteResponse);
   // A read index requested from the primary.
   rpc ReadIndex(ReadIndexRequest) returns (ReadIndexResponse);
+  // openraft leadership transfer: the primary asks a voter to take over.
+  rpc TransferLeader(TransferLeaderRequest) returns (TransferLeaderResponse);
+  // A membership change forwarded to the primary.
+  rpc ForwardMembership(MembershipRequest) returns (MembershipResponse);
 }
 
 message Hello {
@@ -174,4 +178,59 @@ message ReadIndex {
   uint64 primary = 1;
   LogId noop = 2;
   optional LogId committed = 3;
+}
+
+message TransferLeaderRequest {
+  Vote from_leader = 1;
+  uint64 to = 2;
+  optional LogId last_log_id = 3;
+}
+
+message TransferLeaderResponse {
+  oneof result {
+    Empty accepted = 1;
+    // The receiver's vote is not the one the primary expected.
+    VoteMismatch vote_changed = 2;
+    // The receiver has not stored the primary's last entry yet.
+    LogMismatch log_not_flushed = 3;
+  }
+}
+
+message VoteMismatch {
+  Vote expected = 1;
+  Vote actual = 2;
+}
+
+message LogMismatch {
+  optional LogId expected = 1;
+  optional LogId actual = 2;
+}
+
+message AddFollower {
+  uint64 node = 1;
+  string address = 2;
+}
+
+message MembershipRequest {
+  oneof change {
+    AddFollower add_follower = 1;
+    uint64 promote = 2;
+    uint64 remove = 3;
+    uint64 transfer_primary = 4;
+  }
+}
+
+message MembershipResponse {
+  oneof result {
+    // The change is in force.
+    Empty done = 1;
+    // The receiver is not the primary: nothing changed.
+    string not_primary = 2;
+    // The change was refused: nothing changed.
+    string rejected = 3;
+    // The change may or may not be in force.
+    Empty unknown_outcome = 4;
+    // A member speaks an unsupported version: nothing changed.
+    string incompatible_version = 5;
+  }
 }

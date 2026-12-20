@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use czuk_log::format::{EntryKind, FORMAT_VERSION};
 use czuk_log::replica::Outcome;
-use czuk_log::{ProposeError, ReadError};
+use czuk_log::{MembershipError, ProposeError, ReadError};
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory};
 use openraft::raft::{
@@ -20,13 +20,15 @@ use tonic::transport::{Channel, Endpoint as TonicEndpoint};
 use tonic::{Code, Request, Status};
 
 use super::convert::{
-    append_request_to, append_result_from, entry_kind_to, read_answer_from, snapshot_meta_to,
-    snapshot_response_from, vote_request_to, vote_response_from, write_answer_from,
+    append_request_to, append_result_from, entry_kind_to, membership_answer_from,
+    membership_change_to, read_answer_from, snapshot_meta_to, snapshot_response_from,
+    transfer_request_to, transfer_response_from, vote_request_to, vote_response_from,
+    write_answer_from,
 };
 use super::tls::TlsConfig;
 use super::{CLUSTER_HEADER, NODE_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION};
 use crate::config::{Snapshot, TypeConfig};
-use crate::primary::{Attempt, ReadIndex};
+use crate::primary::{Attempt, MembershipChange, ReadIndex};
 use crate::proto;
 use crate::proto::replica_client::ReplicaClient;
 use crate::transport::{Reply, Transport, Undelivered};
@@ -101,8 +103,9 @@ impl Peers {
         if let Some(client) = known {
             return Ok(client);
         }
-        let refused =
-            |reason: String| Undelivered::Refused(format!("node {target} at {address}: {reason}"));
+        let incompatible = |reason: String| {
+            Undelivered::Incompatible(format!("node {target} at {address}: {reason}"))
+        };
         let mut client = self.open(target, address).await?;
         let hello = proto::Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -113,14 +116,20 @@ impl Peers {
         let answer = client
             .handshake(self.request(hello))
             .await
-            .map_err(|status| refused(status.message().to_string()))?
+            .map_err(|status| match status.code() {
+                Code::FailedPrecondition => incompatible(status.message().to_string()),
+                _ => Undelivered::Refused(format!(
+                    "node {target} at {address}: {}",
+                    status.message()
+                )),
+            })?
             .into_inner();
         if answer.protocol_version != PROTOCOL_VERSION
             || answer.format_version != u32::from(FORMAT_VERSION)
             || answer.cluster != self.cluster
             || answer.node != target
         {
-            return Err(refused(format!("incompatible peer: {answer:?}")));
+            return Err(incompatible(format!("incompatible peer: {answer:?}")));
         }
         lock(&self.connections).insert(target, (address.to_string(), client.clone()));
         Ok(client)
@@ -178,11 +187,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn undelivered(target: u64, status: &Status) -> Undelivered {
     let reason = format!("node {target}: {}: {}", status.code(), status.message());
     match status.code() {
+        // The receiver speaks another protocol, or is in another cluster.
+        Code::FailedPrecondition => Undelivered::Incompatible(reason),
         // The receiver refused the message before handling it.
-        Code::FailedPrecondition
-        | Code::PermissionDenied
-        | Code::Unauthenticated
-        | Code::InvalidArgument => Undelivered::Refused(reason),
+        Code::PermissionDenied | Code::Unauthenticated | Code::InvalidArgument => {
+            Undelivered::Refused(reason)
+        }
         // The message may have been handled.
         _ => Undelivered::Lost(reason),
     }
@@ -231,6 +241,31 @@ impl Transport for Arc<Peers> {
             read_answer_from(response.get_ref())
                 .map_err(|error| Undelivered::Lost(error.to_string()))
         })
+    }
+
+    fn forward_membership(
+        &self,
+        _source: u64,
+        target: u64,
+        change: MembershipChange,
+    ) -> Reply<Result<(), Attempt<MembershipError>>> {
+        let peers = Arc::clone(self);
+        Box::pin(async move {
+            let mut request = peers.request(membership_change_to(&change));
+            request.set_timeout(FORWARD_TIMEOUT);
+            let response = peers
+                .call(target, None, |mut client| async move {
+                    client.forward_membership(request).await
+                })
+                .await?;
+            membership_answer_from(response.get_ref())
+                .map_err(|error| Undelivered::Lost(error.to_string()))
+        })
+    }
+
+    fn probe(&self, _source: u64, target: u64, address: String) -> Reply<()> {
+        let peers = Arc::clone(self);
+        Box::pin(async move { peers.connect(target, &address).await.map(|_| ()) })
     }
 }
 
@@ -350,11 +385,20 @@ impl RaftNetworkV2<TypeConfig> for GrpcConnection {
 
     async fn transfer_leader(
         &mut self,
-        _req: TransferLeaderRequest<TypeConfig>,
-        _option: RPCOption,
+        rpc: TransferLeaderRequest<TypeConfig>,
+        option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
-        Err(RPCError::Unreachable(unreachable(
-            "transferring leadership is not implemented yet",
-        )))
+        let message = transfer_request_to(&rpc);
+        let peers = Arc::clone(&self.peers);
+        let response = self
+            .call(&option, |mut client, ttl| async move {
+                let mut request = peers.request(message);
+                request.set_timeout(ttl);
+                client.transfer_leader(request).await
+            })
+            .await
+            .map_err(RPCError::Unreachable)?;
+        transfer_response_from(response.get_ref())
+            .map_err(|e| RPCError::Unreachable(unreachable(e)))
     }
 }

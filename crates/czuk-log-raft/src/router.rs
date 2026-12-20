@@ -21,9 +21,9 @@ use crate::config::{Snapshot, TypeConfig};
 use crate::machine::Machine;
 use czuk_log::format::EntryKind;
 use czuk_log::replica::Outcome;
-use czuk_log::{ProposeError, ReadError};
+use czuk_log::{MembershipError, ProposeError, ReadError};
 
-use crate::primary::{Attempt, Endpoint, ReadIndex};
+use crate::primary::{Attempt, Endpoint, MembershipChange, ReadIndex};
 use crate::rng::SplitMix64;
 use crate::transport::{Reply, Transport, Undelivered};
 
@@ -199,6 +199,29 @@ impl<S: StateMachine> Transport for Router<S> {
                 })
                 .await
         })
+    }
+
+    fn forward_membership(
+        &self,
+        source: u64,
+        target: u64,
+        change: MembershipChange,
+    ) -> Reply<Result<(), Attempt<MembershipError>>> {
+        let router = self.clone();
+        Box::pin(async move {
+            router
+                .deliver(source, target, |primary| async move {
+                    primary.change(change).await
+                })
+                .await
+        })
+    }
+
+    /// In process, a member can be reached once it runs; its address is
+    /// not used.
+    fn probe(&self, source: u64, target: u64, _address: String) -> Reply<()> {
+        let router = self.clone();
+        Box::pin(async move { router.deliver(source, target, |_| async {}).await })
     }
 }
 

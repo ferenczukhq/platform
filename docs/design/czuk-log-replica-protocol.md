@@ -2,7 +2,7 @@
 
 - **Status:** Implemented in `czuk-log-raft` (`czuk_log_raft::grpc`)
 - **Definition:** [`crates/czuk-log-raft/proto/czuk_log/v1/replica.proto`](../../crates/czuk-log-raft/proto/czuk_log/v1/replica.proto)
-- **Decisions:** ADR-0008 (gRPC with mutual TLS), ADR-0012 (forwarding and reads on any member)
+- **Decisions:** ADR-0008 (gRPC with mutual TLS), ADR-0012 (forwarding and reads on any member), ADR-0013 (membership changes)
 
 The members of a `czuk-log` cluster talk to each other through one gRPC service, `czuk_log.v1.Replica`, over HTTP/2 with mutual TLS. It carries openraft's messages (replication, elections, snapshots) and the client requests that members forward to the primary. Clients of the product never use it.
 
@@ -53,6 +53,8 @@ A connection is dropped after any failed call; the next call opens a new one and
 | `InstallSnapshot` | stream: metadata first (vote, last log id, membership), then the CZLS envelope in chunks of up to 1 MiB | vote | openraft snapshot transfer |
 | `ForwardWrite` | one CZLE frame with zero position, epoch and consensus time | outcome, `not_primary`, `unknown_outcome` or `rejected` | writes sent to a member that is not the primary |
 | `ReadIndex` | empty | read index (primary, its first entry of the epoch, its committed entry), `not_primary` or `rejected` | linearizable reads on any member |
+| `TransferLeader` | the primary's vote, the target, the primary's last log id | accepted, vote changed or log not flushed | openraft leadership transfer |
+| `ForwardMembership` | one change: add follower (node, address), promote, remove or transfer primary | `done`, `not_primary`, `rejected`, `unknown_outcome` or `incompatible_version` | membership changes sent to a member that is not the primary (ADR-0013) |
 
 A log id is an epoch (openraft's term) and a position (openraft's index). A vote is a term, the node voted for and whether a quorum granted it. A membership is a list of voter sets (one, or two during a joint change) and the address of every member.
 
@@ -66,6 +68,8 @@ A log id is an epoch (openraft's term) and a position (openraft's index). A vote
 | Any other status, or no answer | The receiver may have handled the call. A forwarded write returns `UnknownOutcome` to the client; a client retry with the same session and request number is applied at most once. |
 
 A member that cannot connect at all (refused connection, TLS failure, failed handshake) treats the call as not delivered.
+
+Before a new member joins, the member asked to add it opens a connection to it and completes the handshake; a failed handshake refuses the change with `IncompatibleVersion` (ADR-0013).
 
 ## Timeouts
 
