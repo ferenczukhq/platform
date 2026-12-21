@@ -13,7 +13,10 @@ use czuk_log::{
     ConsensusTime, MembershipError, ProposeError, ReadError, StateMachine, StateMachineVersion,
 };
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+use openraft::error::{
+    ChangeMembershipError, ClientWriteError, ForwardReason, ForwardToLeader, LinearizableReadError,
+    RaftError,
+};
 use openraft::raft::ReadPolicy;
 use openraft::{BasicNode, ChangeMembers, Raft};
 use tokio::time::Instant;
@@ -123,7 +126,7 @@ impl<S: StateMachine> Endpoint<S> {
             // Refused before an entry was appended: the proposal was
             // definitely not committed.
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(refusal))) => {
-                Err(Attempt::NotPrimary(refusal.to_string()))
+                Err(Attempt::NotPrimary(self.refusal(&refusal)))
             }
             // The entry was appended and then discarded, or the member
             // stopped: the entry may still be committed.
@@ -152,8 +155,15 @@ impl<S: StateMachine> Endpoint<S> {
                 noop: *linearizer.noop_log_id(),
                 committed: linearizer.committed().copied(),
             }),
-            // Not the primary, or leadership not confirmed yet.
-            Err(error) => Err(Attempt::NotPrimary(error.to_string())),
+            Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(refusal))) => {
+                Err(Attempt::NotPrimary(self.refusal(&refusal)))
+            }
+            // Leadership not confirmed by a quorum yet, or the member
+            // stopped.
+            Err(_) => Err(Attempt::NotPrimary(format!(
+                "member {} cannot reach a quorum",
+                self.node
+            ))),
         }
     }
 }
@@ -323,6 +333,19 @@ impl<S: StateMachine> Endpoint<S> {
         }
     }
 
+    /// Why this member refused a request as primary, in the contract's
+    /// words rather than openraft's.
+    fn refusal(&self, refusal: &ForwardToLeader<TypeConfig>) -> String {
+        let node = self.node;
+        match refusal.reason {
+            ForwardReason::LeaseExpired => format!("member {node} cannot reach a quorum"),
+            ForwardReason::LeadershipTransfer => {
+                format!("member {node} is handing over the primary role")
+            }
+            _ => format!("member {node} is not the primary"),
+        }
+    }
+
     /// Waits for a membership change openraft is proposing, for up to
     /// [`QUORUM_TIMEOUT`], and says what its result means.
     async fn settle<T>(
@@ -337,16 +360,28 @@ impl<S: StateMachine> Endpoint<S> {
         match result {
             Ok(_) => Ok(()),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(refusal))) => {
-                Err(Attempt::NotPrimary(refusal.to_string()))
+                Err(Attempt::NotPrimary(self.refusal(&refusal)))
             }
             // A new primary must commit an entry of its epoch before it
             // may change the membership: try again shortly.
             Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
-                error @ ChangeMembershipError::UncommittedLeaderLog(_),
-            ))) => Err(Attempt::NotPrimary(error.to_string())),
+                ChangeMembershipError::UncommittedLeaderLog(_),
+            ))) => Err(Attempt::NotPrimary(format!(
+                "member {} has not yet committed an entry as primary",
+                self.node
+            ))),
             // Refused before anything was appended.
             Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(error))) => {
-                Err(rejected(error.to_string()))
+                Err(rejected(match error {
+                    ChangeMembershipError::InProgress(_) => {
+                        "another membership change is in progress"
+                    }
+                    ChangeMembershipError::EmptyMembership(_) => "the change would leave no voter",
+                    ChangeMembershipError::LearnerNotFound(_) => {
+                        "the node to promote is not a follower"
+                    }
+                    _ => "the membership change is not supported",
+                }))
             }
             Err(_) => Err(Attempt::Failed(MembershipError::UnknownOutcome)),
         }

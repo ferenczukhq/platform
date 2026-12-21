@@ -15,7 +15,8 @@ use czuk_log::{
 };
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::raft::linearizable_read::Linearizer;
-use openraft::{Raft, ServerState};
+use openraft::type_config::alias::InstantOf;
+use openraft::{Instant as _, Raft, RaftMetrics, ServerState};
 
 use crate::config::TypeConfig;
 use crate::machine::Machine;
@@ -129,6 +130,27 @@ impl<S: StateMachine> RaftLog<S> {
     }
 
     /// The primary this member knows of, if any.
+    /// Whether a quorum acknowledged this leader recently enough for it to
+    /// accept writes: openraft's check-quorum lease, which lasts
+    /// `election_timeout_max`. A leader that alone is a quorum always
+    /// holds it.
+    fn holds_quorum_lease(&self, metrics: &RaftMetrics<TypeConfig>) -> bool {
+        let alone = metrics
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .iter()
+            .all(|voters| voters.len() == 1 && voters.contains(&self.node));
+        if alone {
+            return true;
+        }
+        let lease = Duration::from_millis(self.raft.config().election_timeout_max);
+        metrics
+            .last_quorum_acked
+            .as_ref()
+            .is_some_and(|acked| InstantOf::<TypeConfig>::now() < **acked + lease)
+    }
+
     fn known_primary(&self) -> Option<u64> {
         self.raft.metrics().borrow_watched().current_leader
     }
@@ -413,11 +435,18 @@ impl<S: StateMachine> Log for RaftLog<S> {
 
     fn status(&self) -> Status {
         let metrics = self.raft.metrics().borrow_watched().clone();
-        let role = match metrics.state {
-            ServerState::Leader => Role::Primary,
-            ServerState::Follower | ServerState::Candidate => Role::Voter,
-            ServerState::Learner => Role::Follower,
-            _ => Role::Unavailable,
+        let (role, primary) = match (metrics.state, metrics.current_leader) {
+            // openraft keeps a leader that lost its quorum in the Leader
+            // state, but it accepts no write once its quorum lease expires:
+            // report it as unavailable, as it is.
+            (ServerState::Leader, _) if self.holds_quorum_lease(&metrics) => {
+                (Role::Primary, Some(self.node))
+            }
+            (ServerState::Follower, Some(primary)) => (Role::Voter, Some(primary)),
+            (ServerState::Learner, Some(primary)) => (Role::Follower, Some(primary)),
+            // A leader without a quorum, a candidate, or a member that
+            // knows no primary cannot serve requests right now.
+            _ => (Role::Unavailable, None),
         };
         let membership = metrics.membership_config.membership();
         let voters: BTreeSet<u64> = membership.voter_ids().collect();
@@ -440,7 +469,7 @@ impl<S: StateMachine> Log for RaftLog<S> {
             NodeId::new(self.node),
             role,
             Epoch::new(metrics.current_term),
-            metrics.current_leader.map(NodeId::new),
+            primary.map(NodeId::new),
             committed,
             applied,
             self.machine.version(),

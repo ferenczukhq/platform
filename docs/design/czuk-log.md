@@ -228,7 +228,7 @@ Each binary declares the versions it supports with `StateMachine::supported_vers
 |---|---|
 | Primary crashes | A new primary is chosen; committed commands are preserved; in-flight requests may return *unknown outcome* and are retried safely. |
 | Minority of replicas lost | The cluster keeps committing. |
-| Majority of replicas lost | The cluster stops accepting commands (it never accepts commands it cannot make durable). |
+| Majority of replicas lost | The cluster stops accepting commands (it never accepts commands it cannot make durable). About one election timeout later, the remaining members report `Unavailable` with no primary, and requests are rejected with the reason (no primary known, or a primary that cannot reach a quorum). |
 | Network partition | Only the side with a quorum makes progress. |
 | Primary cut off from the others | Writes it has not committed return *unknown outcome* and reads are rejected after five seconds; the side with a quorum elects a new primary. |
 | Corrupted entry on one replica | The replica detects it, stops serving and is rebuilt from healthy replicas. |

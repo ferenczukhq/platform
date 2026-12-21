@@ -12,8 +12,9 @@ pub enum Role {
     Voter,
     /// Receives the log but does not vote.
     Follower,
-    /// Cannot serve requests right now (for example, no primary is known, or
-    /// the node is not a member of the cluster).
+    /// Cannot serve requests right now (for example, no primary is known, a
+    /// primary has lost contact with a quorum, or the node is not a member of
+    /// the cluster).
     Unavailable,
 }
 
@@ -38,7 +39,8 @@ pub struct Status {
     pub role: Role,
     /// Current epoch as seen by this member.
     pub epoch: Epoch,
-    /// Primary known to this member, if any.
+    /// Primary known to this member, if any: `None` while no member is known
+    /// to be able to order commands.
     pub primary: Option<NodeId>,
     /// Highest position known to be committed.
     pub committed: Position,

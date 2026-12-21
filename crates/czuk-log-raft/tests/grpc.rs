@@ -185,7 +185,13 @@ fn members_join_take_over_and_leave_over_the_network() {
             .unwrap();
         follower.promote(NodeId::new(4)).await.unwrap();
         follower.transfer_primary(NodeId::new(4)).await.unwrap();
-        assert_eq!(fourth.log().status().role, czuk_log::Role::Primary);
+        // The new primary reports itself as such once a quorum has
+        // acknowledged it, a heartbeat later.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while fourth.log().status().role != czuk_log::Role::Primary {
+            assert!(tokio::time::Instant::now() < deadline, "not primary");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         fourth.log().remove(old.node()).await.unwrap();
         let last = fourth
             .log()
@@ -287,5 +293,45 @@ fn an_upgrade_waits_until_every_member_runs_a_binary_that_supports_it() {
             matches!(error, MembershipError::IncompatibleVersion(_)),
             "{error}"
         );
+    });
+}
+
+#[test]
+fn a_primary_left_alone_reports_that_it_cannot_reach_a_quorum() {
+    runtime().block_on(async {
+        let mut nodes = start_cluster(
+            3,
+            Probe::new(),
+            SessionPolicy::default(),
+            czuk_log::replica::system_clock,
+            None,
+        )
+        .await;
+        let first = primary(&nodes).await.node();
+        let index = nodes.iter().position(|node| node.log().node() == first);
+        nodes.remove(index.unwrap()).shutdown().await.unwrap();
+        let survivor = primary(&nodes).await;
+        let session = survivor.open_session().await.unwrap();
+
+        let index = nodes
+            .iter()
+            .position(|node| node.log().node() != survivor.node());
+        nodes.remove(index.unwrap()).shutdown().await.unwrap();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while survivor.status().role != czuk_log::Role::Unavailable {
+            assert!(tokio::time::Instant::now() < deadline, "still primary");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(survivor.status().primary, None);
+        match survivor
+            .propose(session, RequestNumber::new(1), vec![1])
+            .await
+        {
+            Err(ProposeError::Rejected(reason)) => assert_eq!(
+                reason,
+                format!("member {} cannot reach a quorum", survivor.node())
+            ),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
     });
 }
